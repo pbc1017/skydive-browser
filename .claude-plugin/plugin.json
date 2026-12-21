@@ -1,0 +1,14 @@
+{
+  "name": "skydive-browser",
+  "version": "0.1.0",
+  "description": "Automate Chrome and Chromium in background tabs with accessibility diffs, visual inspection and streamed actions.",
+  "author": {
+    "name": "pbc1017",
+    "url": "https://github.com/pbc1017"
+  },
+  "repository": "https://github.com/pbc1017/skydive-browser",
+  "license": "MIT",
+  "keywords": ["browser-automation", "chromium", "cdp", "mcp", "playwright", "accessibility"],
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json"
+}

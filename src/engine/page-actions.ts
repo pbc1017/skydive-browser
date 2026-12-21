@@ -1,0 +1,429 @@
+import { randomUUID } from 'node:crypto'
+import { realpathSync, statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Script } from 'node:vm'
+import { type CDPSession, type Locator, type Page, selectors } from 'playwright-core'
+import type { TabPage } from '../broker/cdp.ts'
+import type { TabEvents } from '../broker/tab-events.ts'
+import { safeText } from '../shared/sanitize.ts'
+import type { ActionEffect, SignedRef } from '../types.ts'
+import type { ClickMode, TabCommand } from './dsl-parser.ts'
+import type { Point, Rect } from './visual-peek.ts'
+
+export function measureLayout() {
+  const root = document.documentElement
+  const elements = document.querySelectorAll('body *')
+  const overflowing: { tag: string; overflow: number }[] = []
+  for (let i = 0; i < Math.min(elements.length, 5000) && overflowing.length < 10; i++) {
+    const element = elements.item(i)
+    const rect = element.getBoundingClientRect()
+    const overflow = Math.ceil(Math.max(-rect.left, rect.right - root.clientWidth))
+    if (overflow > 0) overflowing.push({ tag: element.localName, overflow })
+  }
+  return {
+    horizontalOverflow: Math.max(0, root.scrollWidth - root.clientWidth),
+    overflowing,
+    truncated: elements.length > 5000 || overflowing.length === 10,
+  }
+}
+
+// Keep the original pane in a page-side handle: a successful wheel can put
+// an entirely different element under the pointer.
+function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number; report: boolean }) {
+  const roots: (Document | ShadowRoot)[] = [document]
+  let hit = document.elementFromPoint(x, y)
+  while (hit?.shadowRoot) {
+    const root = hit.shadowRoot
+    const inner = root.elementFromPoint(x, y)
+    if (!inner || inner === hit) break
+    roots.push(root)
+    hit = inner
+  }
+  function parent(el: Element): Element | null {
+    if (el.assignedSlot || el.parentElement) return el.assignedSlot ?? el.parentElement
+    const root = el.getRootNode()
+    return root instanceof ShadowRoot ? root.host : null
+  }
+  const viewport = document.scrollingElement ?? document.documentElement
+  const limit = (el: Element) => (dx ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight)
+  let pane = viewport
+  for (let el = hit; el && el !== viewport; el = parent(el)) {
+    const style = getComputedStyle(el)
+    if (limit(el) > 0 && /^(auto|scroll|overlay)$/.test(dx ? style.overflowX : style.overflowY)) {
+      pane = el
+      break
+    }
+  }
+  const left = pane.scrollLeft,
+    top = pane.scrollTop
+  const pageX = scrollX,
+    pageY = scrollY
+
+  function visible(el: HTMLElement) {
+    const rect = el.getBoundingClientRect()
+    let left = Math.max(0, rect.left),
+      right = Math.min(innerWidth, rect.right)
+    let top = Math.max(0, rect.top),
+      bottom = Math.min(innerHeight, rect.bottom)
+    if (left >= right || top >= bottom || !el.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
+      return false
+    for (let node: Element | null = el; node; node = parent(node)) {
+      if (node.getAttribute('aria-hidden') === 'true') return false
+      if (node === el || node === viewport) continue
+      const { overflowX, overflowY } = getComputedStyle(node)
+      if (overflowX === 'visible' && overflowY === 'visible') continue
+      const box = node.getBoundingClientRect()
+      if (overflowX !== 'visible') {
+        left = Math.max(left, box.left + node.clientLeft)
+        right = Math.min(right, box.left + node.clientLeft + node.clientWidth)
+      }
+      if (overflowY !== 'visible') {
+        top = Math.max(top, box.top + node.clientTop)
+        bottom = Math.min(bottom, box.top + node.clientTop + node.clientHeight)
+      }
+      if (left >= right || top >= bottom) return false
+    }
+    return true
+  }
+
+  function headingsAfterWheel() {
+    const headings: string[] = []
+    for (const root of roots) {
+      for (const node of root.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')) {
+        if (!(node instanceof HTMLElement) || !visible(node)) continue
+        // biome-ignore lint/performance/useDomNodeTextContent: Only report rendered text; descendants may be hidden.
+        const text = node.innerText.trim().slice(0, 100)
+        if (text) headings.push(text)
+        if (headings.length === 10) return headings
+      }
+    }
+    return headings
+  }
+
+  return () => {
+    const pageMoved = scrollX !== pageX || scrollY !== pageY
+    const paneMoved = () => pane.scrollLeft !== left || pane.scrollTop !== top
+    if (!pageMoved && !paneMoved() && pane.isConnected) {
+      const rtl = dx !== 0 && getComputedStyle(pane).direction === 'rtl'
+      const min = rtl ? -limit(pane) : 0
+      const max = rtl ? 0 : limit(pane)
+      const position = dx ? left : top
+      if ((dx || dy) > 0 ? position < max : position > min) {
+        pane.scrollBy({ left: dx, top: dy, behavior: 'instant' })
+      }
+    }
+    const target = pageMoved && !paneMoved() ? viewport : pane
+    return {
+      moved: pageMoved || paneMoved(),
+      scrolled: { x: target.scrollLeft, y: target.scrollTop, maxScroll: limit(target) },
+      visibleHeadings: report ? headingsAfterWheel() : [],
+    }
+  }
+}
+
+// Check both the supplied and canonical names. In particular, never send a
+// caller-controlled symlink to Chromium, or echo filesystem errors to the model.
+function uploadFile(path: string) {
+  const denied =
+    /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.config\/+(?:skydive-browser|opencode)|\.gemini|\.codex|etc\/+shadow|\.env[^/]*|[^/]+\.env(?:[.-][^/]*)?)(?:\/|$)/i
+  if (!isAbsolute(path) || denied.test(path.replaceAll('\\', '/'))) return
+  try {
+    const resolved = realpathSync(path)
+    if (!denied.test(resolved.replaceAll('\\', '/')) && statSync(resolved).isFile()) return resolved
+  } catch {
+    /* fail closed */
+  }
+}
+
+// cloneNode copies attributes but cannot copy this property during a locator retry.
+await selectors.register('skydiveIdentity', () => ({
+  queryAll(root: Element, nonce: string) {
+    return Reflect.get(root, nonce)?.() ? [root] : []
+  },
+}))
+
+function stamp(this: HTMLElement, nonce: string, action: string) {
+  if (!this.isConnected) return
+  if (action === 'upload' && (!(this instanceof HTMLInputElement) || this.type !== 'file')) return
+  let target: HTMLElement = this
+  if (action === 'click' && this instanceof HTMLInputElement && /^(checkbox|radio)$/.test(this.type)) {
+    const box = this.getBoundingClientRect()
+    const visible = { opacityProperty: true, visibilityProperty: true }
+    if (box.width <= 1 || box.height <= 1 || !this.checkVisibility(visible)) {
+      const label = Array.from(this.labels ?? []).find(l => l.control === this && l.checkVisibility(visible))
+      if (label && !this.disabled) target = label
+    }
+  }
+  Object.defineProperty(target, nonce, {
+    configurable: true,
+    value: () => target === this || (target as HTMLLabelElement).control === this,
+  })
+  target.setAttribute('data-skydive-pin', nonce)
+  return target
+}
+
+export async function pinLocator(
+  tab: TabPage,
+  { backendNodeId, frameId }: SignedRef,
+  action: string,
+  cleanups: (() => Promise<void>)[],
+) {
+  const target = tab.frames?.get(frameId)
+  if (tab.frames && frameId !== tab.frames.mainId && (!target || target.frame.isDetached())) return
+  const session = target?.session ?? tab.session
+  const nonce = randomUUID()
+  const { object } = await session.send('DOM.resolveNode', { backendNodeId })
+  const objectId = object.objectId
+  if (!objectId) return
+  cleanups.push(async () => {
+    await session.send('Runtime.releaseObject', { objectId })
+  })
+  const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
+    objectId,
+    functionDeclaration: String(stamp),
+    arguments: [{ value: nonce }, { value: action }],
+  })
+  const pinned = result.objectId
+  if (exceptionDetails || !pinned) return
+  cleanups.push(async () => {
+    try {
+      await session.send('Runtime.callFunctionOn', {
+        objectId: pinned,
+        arguments: [{ value: nonce }],
+        functionDeclaration: `function(pin) {
+          delete this[pin]
+          if (this.getAttribute('data-skydive-pin') === pin) this.removeAttribute('data-skydive-pin')
+          if (!this.isConnected) {
+            for (const copy of this.ownerDocument.querySelectorAll('[data-skydive-pin="' + pin + '"]'))
+              copy.removeAttribute('data-skydive-pin')
+          }
+        }`,
+      })
+    } finally {
+      await session.send('Runtime.releaseObject', { objectId: pinned })
+    }
+  })
+  return (target?.frame ?? tab.page).locator(`[data-skydive-pin="${nonce}"] >> skydiveIdentity=${nonce}`)
+}
+
+export function center(box: Rect) {
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+}
+
+async function gesture(session: CDPSession, from: Point, to: Point | undefined, mode: ClickMode, valid: () => boolean) {
+  const button = mode === 'right' ? 'right' : 'left'
+  const start = { x: from.x, y: from.y }
+  const mouse = (type: 'mouseMoved' | 'mousePressed' | 'mouseReleased', point: Point, clickCount = 0) =>
+    session.send('Input.dispatchMouseEvent', {
+      type,
+      x: point.x,
+      y: point.y,
+      button,
+      clickCount,
+      buttons: type === 'mouseReleased' ? 0 : button === 'right' ? 2 : 1,
+    })
+  await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...start })
+  const clicks = mode === 'triple' ? 3 : mode === 'double' ? 2 : 1
+  for (let count = 1; count <= clicks; count++) {
+    if (!valid()) return 'STALE_EPOCH'
+    await mouse('mousePressed', start, count)
+    // On an interrupted drag, clear the button outside the page. Releasing on
+    // the original control could turn a cancelled drag into an unintended click.
+    let release = to ? { x: -1, y: -1 } : start
+    try {
+      if (to) {
+        for (let i = 1; i <= 8; i++) {
+          if (!valid()) return 'STALE_EPOCH'
+          await mouse('mouseMoved', { x: from.x + ((to.x - from.x) * i) / 8, y: from.y + ((to.y - from.y) * i) / 8 })
+        }
+        if (!valid()) return 'STALE_EPOCH'
+        release = to
+      }
+    } finally {
+      await mouse('mouseReleased', release, count)
+    }
+  }
+}
+
+async function evaluate(page: Page, session: CDPSession, js: string) {
+  if (!/\bawait\b/.test(js)) return page.evaluate(js)
+  // Playwright awaits the returned promise and preserves its normal serialization.
+  // Syntax-check only: never execute user code locally or retry a runtime error.
+  const expression = `(async () => (\n${js.replace(/;\s*$/, '')}\n))()`
+  try {
+    new Script(expression)
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    // The REPL returns a statement list's last value, which can itself be a promise.
+    let response = await session.send('Runtime.evaluate', {
+      expression: js,
+      replMode: true,
+      awaitPromise: true,
+    })
+    const { objectId } = response.result
+    try {
+      if (objectId && !response.exceptionDetails) {
+        response = await session.send('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: 'function() { return this }',
+          awaitPromise: true,
+          returnByValue: true,
+        })
+      }
+      const error = response.exceptionDetails
+      if (error) throw new Error(error.exception?.description ?? error.text)
+      return response.result.value
+    } finally {
+      if (objectId) await session.send('Runtime.releaseObject', { objectId }).catch(() => {})
+    }
+  }
+  return page.evaluate(expression)
+}
+
+type PageAction = Exclude<
+  TabCommand,
+  {
+    action: 'close' | 'back' | 'forward' | 'reload' | 'goto' | 'wait' | 'peek' | 'peek_xy' | 'snapshot'
+  }
+>
+
+interface ActionContext {
+  tab: TabPage
+  events: TabEvents
+  pins: Locator[]
+  points: Point[]
+  timeout: { timeout: number; signal: AbortSignal }
+  valid: () => boolean
+  cleanups: (() => Promise<void>)[]
+  report: boolean
+}
+
+type ActionOutcome =
+  | { failure: 'OCCLUDED_BY_OVERLAY' | 'STALE_EPOCH' | 'INVALID_UPLOAD_PATH' }
+  | { value: unknown; effect: ActionEffect; code?: string }
+
+export async function runPageAction(cmd: PageAction, context: ActionContext): Promise<ActionOutcome> {
+  const {
+    tab: { page, session },
+    events,
+    pins,
+    points,
+    timeout,
+    valid,
+    cleanups,
+    report,
+  } = context
+  const target = pins[0]
+  function pin(index: number) {
+    const locator = pins[index]
+    if (!locator) throw new Error('Missing action target')
+    return locator
+  }
+  let value: unknown
+  let code: string | undefined
+  let effect: ActionEffect = 'unknown'
+  switch (cmd.action) {
+    case 'dialog':
+      events.pendingDialog = { accept: cmd.accept, promptText: cmd.promptText }
+      break
+    case 'wait_download':
+      value = await events.wait(cmd.ms, timeout.signal)
+      break
+    case 'click':
+      await pin(0).click(timeout)
+      break
+    case 'type':
+      await pin(0).fill(cmd.text, timeout)
+      break
+    case 'type_text':
+      await page.keyboard.type(cmd.text, { delay: 0 })
+      break
+    case 'hover':
+      await pin(0).hover(timeout)
+      break
+    case 'hover_xy':
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cmd.x, y: cmd.y })
+      break
+    case 'select':
+      await pin(0).selectOption(cmd.value, timeout)
+      break
+    case 'scroll':
+    case 'scroll_xy': {
+      let point: Point
+      if (cmd.action === 'scroll_xy') point = cmd
+      else if (target) {
+        await target.scrollIntoViewIfNeeded(timeout)
+        const box = await target.boundingBox(timeout)
+        if (!box) return { failure: 'OCCLUDED_BY_OVERLAY' }
+        point = center(box)
+      } else {
+        const { cssVisualViewport } = await session.send('Page.getLayoutMetrics')
+        point = { x: cssVisualViewport.clientWidth / 2, y: cssVisualViewport.clientHeight / 2 }
+      }
+      const { direction, px } = cmd
+      const dx = direction === 'left' ? -px : direction === 'right' ? px : 0
+      const dy = direction === 'up' ? -px : direction === 'down' ? px : 0
+      const { x, y } = point
+      const wheel = await page.evaluateHandle(prepareWheel, { x, y, dx, dy, report })
+      cleanups.push(() => wheel.dispose())
+      if (!valid()) return { failure: 'STALE_EPOCH' }
+      await session.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: dx, deltaY: dy })
+      // Chromium acknowledges wheels before paint. Use the host clock even
+      // when background tabs have suspended animation frames and timers.
+      await delay(50)
+      if (!valid()) return { failure: 'STALE_EPOCH' }
+      const { moved, scrolled, visibleHeadings } = await wheel.evaluate(finish => finish())
+      effect = moved ? 'changed' : 'unchanged'
+      if (report) value = { scrolled, visibleHeadings: visibleHeadings.map(safeText) }
+      break
+    }
+    case 'click_xy':
+    case 'drag_xy':
+    case 'drag': {
+      if (!points[0]) {
+        await pin(0).dragTo(pin(1), timeout)
+        break
+      }
+      const failure = await gesture(
+        session,
+        points[0],
+        points[1],
+        cmd.action === 'click_xy' ? cmd.button : 'left',
+        valid,
+      )
+      if (failure) return { failure }
+      break
+    }
+    case 'upload': {
+      const file = uploadFile(cmd.path)
+      if (!file) return { failure: 'INVALID_UPLOAD_PATH' }
+      if (!valid()) return { failure: 'STALE_EPOCH' }
+      await pin(0).setInputFiles(file, timeout)
+      break
+    }
+    case 'eval': {
+      const result = await evaluate(page, session, cmd.js)
+      let json: string | undefined
+      try {
+        json = JSON.stringify(result)
+      } catch {
+        code = 'INVALID_EVAL_RESULT'
+      }
+      if (json !== undefined) {
+        if (Buffer.byteLength(json) > 16 * 1024) code = 'EVAL_RESULT_TOO_LARGE'
+        else value = JSON.parse(json)
+      }
+      break
+    }
+    case 'check_layout':
+      value = await page.evaluate(measureLayout)
+      break
+    case 'press':
+      if (!valid()) return { failure: 'STALE_EPOCH' }
+      if (target) await target.press(cmd.key, timeout)
+      else await page.keyboard.press(cmd.key)
+      break
+  }
+  return { value, code, effect }
+}

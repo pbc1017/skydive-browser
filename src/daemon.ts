@@ -1,0 +1,767 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { createServer, type IncomingMessage } from 'node:http'
+import { z } from 'zod'
+import { type BrowserAdapter, CdpBroker, type TabPage } from './broker/cdp.ts'
+import { LeaseRequiredError, LockManager, TabLockedError } from './broker/lock-manager.ts'
+import { ensureCommittedNavigation, UncommittedNavigation } from './broker/navigation.ts'
+import { trackEvents } from './broker/tab-events.ts'
+import { configuredProvider, localEnv, providers } from './config/env.ts'
+import { type Command, LineParser } from './engine/dsl-parser.ts'
+import { OpenCodeServer } from './engine/opencode-server.ts'
+import { measureLayout } from './engine/page-actions.ts'
+import {
+  AutoSession,
+  canonicalProvider,
+  LiveError,
+  liveProvider,
+  openAICompatibleConfigured,
+  ScriptedStreamProvider,
+  type StreamingProvider,
+} from './engine/providers.ts'
+import { StreamOperator } from './engine/stream-operator.ts'
+import { compactResults, type Observation, type TabOperations } from './engine/tab-router.ts'
+import { EpochWatcher } from './guard/epoch-watcher.ts'
+import { diffSnapshots } from './observation/ax-diff.ts'
+import { scopeIds, takeSnapshot } from './observation/ax-snapshot.ts'
+import { collectDiagnostics, consoleOptions, networkOptions } from './observation/diagnostics.ts'
+import { RefRegistry } from './observation/ref-registry.ts'
+import { isMain } from './shared/entrypoint.ts'
+import { profilePattern } from './types.ts'
+
+const id = z.string().trim().min(1).max(256)
+const profile = z.string().regex(profilePattern).optional()
+const agent = z.object({ agentId: id })
+const readConsole = agent.extend(consoleOptions)
+const readNetwork = agent.extend(networkOptions)
+const claim = agent.extend({
+  ttlMs: z
+    .number()
+    .int()
+    .positive()
+    .max(2 ** 31 - 1)
+    .default(60_000),
+})
+const open = claim.extend({
+  profile,
+  url: z
+    .url({ protocol: /^https?$/ })
+    .or(z.literal('about:blank'))
+    .refine(raw => {
+      const url = URL.parse(raw)
+      return url && !url.username && !url.password
+    }),
+})
+const output = { compact: z.boolean().default(true), verbose: z.boolean().optional() }
+const budget = { maxNodes: z.int().min(1).max(2000).optional(), maxLabelChars: z.int().min(1).max(2048).optional() }
+const snapshot = agent.extend({
+  ...output,
+  ...budget,
+  selector: z.string().optional(),
+  query: z.string().optional(),
+  diff: z.boolean().default(false),
+})
+const check = agent.extend({ ref: z.string().regex(/^e[1-9]\d*$/), expectedEpoch: z.int().positive().optional() })
+const run = agent.extend({
+  ...budget,
+  tabIds: z.array(id).min(1).optional(),
+  allowDestructive: z.boolean().optional(),
+  approvalTokens: z.array(z.string()).optional(),
+})
+const dsl = run.extend({ ...output, dsl: z.string().min(1), requestId: id.optional() })
+const stream = run.extend({
+  async: z.boolean().default(false),
+  task: z.string().min(1),
+  provider: z.enum(providers).optional(),
+  model: id.optional(),
+  maxTurns: z.int().min(1).max(20).default(10),
+})
+
+class HttpError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+class ActionDisconnected extends Error {
+  readonly code = 'CDP_DISCONNECTED'
+  constructor() {
+    super('CDP disconnected during execution. Verify the tab before retrying.')
+  }
+}
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 65536) throw new HttpError(413, 'Body too large')
+    chunks.push(chunk)
+  }
+  if (!size) return {}
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+    throw new HttpError(415, 'Expected application/json')
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString())
+  } catch {
+    throw new HttpError(400, 'Invalid JSON')
+  }
+}
+
+interface StreamRun {
+  agentId: string
+  controller: AbortController
+  operator?: StreamOperator
+  pending: string[]
+  state: { runId: string; status: string; error?: string; code?: string }
+  work?: Promise<unknown>
+}
+
+export function createDaemon(
+  adapter: BrowserAdapter,
+  locks = new LockManager(),
+  validate?: (cmd: Command) => void,
+  makeLive: (
+    ...args: Parameters<typeof liveProvider>
+  ) => ReturnType<typeof liveProvider> | StreamingProvider = liveProvider,
+  openCode = new OpenCodeServer(),
+) {
+  const observations = new Map<string, Observation>()
+  const createdBy = new Map<string, string>()
+  const busy = new Set<string>()
+  const runs = new Map<string, Promise<void>>()
+  const streams = new Map<string, StreamRun>()
+  const requests = new Map<string, { digest: string; work: Promise<unknown> }>()
+  const shutdown = new AbortController()
+  const diagnostics = new Map<string, ReturnType<typeof collectDiagnostics>>()
+  const checkingClose = new Map<string, symbol>()
+  const retired = new Map<string, { registry: RefRegistry; epoch: number }>()
+  let connection = new AbortController()
+
+  function detach(tabId: string) {
+    const state = observations.get(tabId)
+    if (state) {
+      observations.delete(tabId)
+      retired.set(tabId, { registry: state.registry.successor(), epoch: state.watcher.epoch + 1 })
+      state.watcher.stop()
+    }
+    diagnostics.get(tabId)?.dispose()
+    diagnostics.delete(tabId)
+  }
+
+  const unsubscribe = adapter.onConnectionChange?.(targets => {
+    checkingClose.clear()
+    if (targets) {
+      locks.prune(targets)
+      for (const id of retired.keys()) if (!targets.has(id)) retired.delete(id)
+      return
+    }
+    const stale = connection
+    connection = new AbortController()
+    for (const id of new Set([...observations.keys(), ...diagnostics.keys()])) detach(id)
+    stale.abort(new ActionDisconnected())
+  })
+
+  function discard(tabId: string) {
+    checkingClose.delete(tabId)
+    createdBy.delete(tabId)
+    detach(tabId)
+    retired.delete(tabId)
+  }
+  locks.on('released', discard)
+
+  function listen(tab: TabPage) {
+    const { tabId, page } = tab
+    if (diagnostics.has(tabId)) return
+    checkingClose.delete(tabId)
+    const events = trackEvents(tab)
+    const log = collectDiagnostics(page)
+    const close = async () => {
+      if (diagnostics.get(tabId) !== entry) return
+      if (!adapter.onConnectionChange) return locks.forceRelease(tabId)
+      // Playwright can close a detached page before reporting a CDP disconnect.
+      // Only a missing target ends the lease. A later claim or reconnect wins.
+      detach(tabId)
+      const check = Symbol()
+      checkingClose.set(tabId, check)
+      const tabs = await adapter.listTabs().catch(() => undefined)
+      if (checkingClose.get(tabId) !== check) return
+      checkingClose.delete(tabId)
+      if (tabs && !tabs.some(t => t.tabId === tabId)) locks.forceRelease(tabId)
+    }
+    const entry = {
+      ...log,
+      dispose() {
+        page.off('close', close)
+        events.dispose()
+        log.dispose()
+      },
+    }
+    page.once('close', close)
+    diagnostics.set(tabId, entry)
+  }
+
+  function failures(tabId: string) {
+    return (
+      diagnostics
+        .get(tabId)
+        ?.network({ failedOnly: true, limit: 3, clear: false })
+        .map(r => `${r.origin}${r.pathname} ${r.status ?? r.errorText ?? 'failed'}`)
+        .join(', ') ?? ''
+    )
+  }
+
+  function requireOwner(tabId: string, agentId: string) {
+    try {
+      locks.assertOwner(tabId, agentId)
+    } catch (error) {
+      if (error instanceof TabLockedError) throw new HttpError(409, 'Tab leased by another agent')
+      throw error
+    }
+  }
+
+  function status(run: StreamRun) {
+    return { ...run.state, ...run.operator?.progress() }
+  }
+
+  // Reserve overlapping batches in arrival order. A second request by the
+  // same owner must not interleave observations with a running plan.
+  async function schedule<T>(ids: string[], work: (reserve: (id: string) => void) => Promise<T>) {
+    const reserved = new Set(ids)
+    const prior = ids.map(id => runs.get(id))
+    const gate = Promise.withResolvers<void>()
+    for (const id of ids) runs.set(id, gate.promise)
+    try {
+      await Promise.all(prior)
+      return await work(id => {
+        if (busy.has(id) || runs.has(id)) throw new HttpError(409, 'Tab operation in progress')
+        reserved.add(id)
+        runs.set(id, gate.promise)
+      })
+    } finally {
+      for (const id of reserved) if (runs.get(id) === gate.promise) runs.delete(id)
+      gate.resolve()
+    }
+  }
+
+  async function readTab<T>(id: string, read: (tab: TabPage) => Promise<T>) {
+    return adapter.readTab ? adapter.readTab(id, read) : read(await adapter.getPageByTargetId(id))
+  }
+
+  async function observation(tabId: string, tab: TabPage) {
+    const existing = observations.get(tabId)
+    if (existing?.tab.session === tab.session) return existing
+    if (existing) detach(tabId)
+    listen(tab)
+    const prior = retired.get(tabId)
+    const watcher = new EpochWatcher(tabId, prior?.epoch)
+    const registry = prior?.registry ?? new RefRegistry(tabId)
+    watcher.start(tab.page)
+    retired.delete(tabId)
+    const state: Observation = { tab, watcher, registry }
+    observations.set(tabId, state)
+    return state
+  }
+
+  function tabOperations(agentId: string, signal: AbortSignal, reserve: (id: string) => void): TabOperations {
+    const adopted = new Set<string>()
+    async function attach(tab: TabPage, url?: string) {
+      const { tabId } = tab
+      reserve(tabId)
+      locks.claim(tabId, agentId, 60_000)
+      try {
+        signal.throwIfAborted()
+        listen(tab)
+        const recovered = await ensureCommittedNavigation(
+          tab,
+          url,
+          'domcontentloaded',
+          () => {
+            signal.throwIfAborted()
+            requireOwner(tabId, agentId)
+          },
+          () => failures(tabId),
+        )
+        const state = await observation(tabId, tab)
+        state.recovered = recovered
+        signal.throwIfAborted()
+        locks.renew(tabId, agentId, 60_000)
+        createdBy.set(tabId, agentId)
+        adopted.add(tabId)
+        return state
+      } catch (error) {
+        if (locks.release(tabId, agentId) && url) await adapter.closeTab(tabId).catch(() => {})
+        if (error instanceof UncommittedNavigation) throw error
+        throw new HttpError(502, 'Tab initialization failed')
+      }
+    }
+    return {
+      watch: adapter.watchPopupTargets?.bind(adapter),
+      failures,
+      async open(profile, url) {
+        return attach(await adapter.openTab(profile, 'about:blank'), url)
+      },
+      async popup(openerId, child) {
+        // The scoped CDP discovery event and Playwright popup can both fire.
+        // Resolve exact identity, never infer a child from URL or tab order.
+        let id: string
+        if (typeof child === 'string') id = child
+        else {
+          if (child.isClosed()) return
+          const session = await child.context().newCDPSession(child)
+          try {
+            id = (await session.send('Target.getTargetInfo')).targetInfo.targetId
+          } finally {
+            await session.detach().catch(() => {})
+          }
+        }
+        if (adopted.has(id)) return
+        const tab = await adapter.getPageByTargetId(id)
+        if (tab.page.isClosed() || (typeof child !== 'string' && tab.page !== child)) return
+        requireOwner(openerId, agentId)
+        signal.throwIfAborted()
+        adopted.add(id)
+        return attach(tab)
+      },
+      async close(id) {
+        requireOwner(id, agentId)
+        if (createdBy.get(id) !== agentId) return false
+        await adapter.closeTab(id)
+        locks.forceRelease(id)
+        return true
+      },
+    }
+  }
+
+  async function route(req: IncomingMessage, signal: AbortSignal) {
+    if (req.headers.origin || !/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(req.headers.host ?? '')) {
+      throw new HttpError(403, 'Local clients only')
+    }
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const path = url.pathname
+    const control = /^\/stream\/([\w-]+)(?:\/(steer|abort))?$/.exec(path)
+    if (control?.[1]) {
+      const run = streams.get(control[1])
+      if (!run) throw new HttpError(404, 'Unknown stream')
+      if (req.method === 'GET' && !control[2]) {
+        const owner = url.searchParams.get('agentId')
+        if ((owner || run.state.status === 'confirmation_required') && owner !== run.agentId) {
+          throw new HttpError(403, 'Wrong agent')
+        }
+        return status(run)
+      }
+      if (req.method !== 'POST' || !control[2]) throw new HttpError(405, 'Invalid stream operation')
+      const body = await readBody(req)
+      if (agent.parse(body).agentId !== run.agentId) throw new HttpError(403, 'Wrong agent')
+      if (!run.work || run.controller.signal.aborted) throw new HttpError(409, 'Stream inactive')
+      if (control[2] === 'abort') {
+        run.controller.abort()
+        // A queued request may be behind a slow, unrelated generation. Keep
+        // its FIFO reservation until that predecessor finishes, but acknowledge
+        // the cancellation now. A dispatched browser action still drains.
+        run.state.status = 'aborted'
+      } else {
+        const { instruction } = agent.extend({ instruction: z.string().trim().min(1) }).parse(body)
+        if (run.operator) run.operator.steer(instruction)
+        else run.pending.push(instruction)
+      }
+      return status(run)
+    }
+    if (req.method === 'GET') {
+      if (path === '/health') {
+        const env = localEnv()
+        return {
+          ok: true,
+          providers: {
+            opencode: true,
+            openai: !!env.OPENAI_API_KEY,
+            anthropic: !!env.ANTHROPIC_API_KEY,
+            gemini: !!env.GEMINI_API_KEY,
+            openaiCompatible: openAICompatibleConfigured(env),
+          },
+        }
+      }
+      if (path === '/profiles') return adapter.profiles()
+      if (path === '/tabs') return adapter.listTabs(profile.parse(url.searchParams.get('profile') ?? undefined))
+    }
+    if (req.method !== 'POST') throw new HttpError(404, 'Unknown route')
+    const body = await readBody(req)
+    if (path === '/dsl' || path === '/stream') {
+      const input = path === '/dsl' ? dsl.parse(body) : stream.parse(body)
+      const { agentId } = input
+      await adapter.ensureConnected?.()
+      // Check before resolving leases: the original batch may have closed them.
+      const key = 'dsl' in input && input.requestId ? JSON.stringify([agentId, input.requestId]) : undefined
+      const digest = key ? createHash('sha256').update(JSON.stringify(input)).digest('hex') : ''
+      if (key) {
+        const cached = requests.get(key)
+        if (cached) {
+          if (cached.digest !== digest) throw new HttpError(409, 'requestId already used for different input')
+          return cached.work
+        }
+        if (requests.size >= 1024) throw new HttpError(429, 'Too many cached DSL requests')
+      }
+      const ids = input.tabIds ?? locks.listByAgent(agentId).map(l => l.tabId)
+      if (new Set(ids).size !== ids.length) throw new HttpError(409, 'Select distinct leased tabs')
+      const assertOwner = (id: string) => requireOwner(id, agentId)
+      for (const id of ids) {
+        assertOwner(id)
+        if (busy.has(id)) throw new HttpError(409, 'Tab operation in progress')
+      }
+      let slots = ids.length
+      if ('dsl' in input) {
+        for (const cmd of new LineParser().push(`${input.dsl}\n`)) {
+          if (cmd.action === 'done') break
+          if (cmd.action === 'open') slots++
+          else if (!ids.includes(cmd.tab) && !(/^t[1-9]\d*$/.test(cmd.tab) && Number(cmd.tab.slice(1)) <= slots)) {
+            throw new HttpError(409, 'Unleased target')
+          }
+          validate?.(cmd)
+        }
+      }
+      if (!slots) throw new HttpError(409, 'Select distinct leased tabs')
+      const runId = randomUUID()
+      const record: StreamRun = {
+        agentId,
+        controller: new AbortController(),
+        pending: [],
+        state: { runId, status: 'queued' },
+      }
+      const background = 'async' in input && input.async
+      const lifetime = AbortSignal.any([shutdown.signal, record.controller.signal, ...(background ? [] : [signal])])
+      const work = schedule(ids, async reserve => {
+        lifetime.throwIfAborted()
+        ids.forEach(assertOwner)
+        const states = await Promise.allSettled(
+          ids.map(
+            async id =>
+              [
+                id,
+                await readTab(id, tab => {
+                  assertOwner(id)
+                  return observation(id, tab)
+                }),
+              ] as const,
+          ),
+        )
+        const tabs = new Map(
+          states.map(state => {
+            if (state.status === 'rejected') throw state.reason
+            return state.value
+          }),
+        )
+        lifetime.throwIfAborted()
+        ids.forEach(assertOwner)
+        for (const [id, state] of tabs) if (observations.get(id) !== state) throw new Error('CDP disconnected')
+        const current = connection
+        const actionSignal = AbortSignal.any([lifetime, current.signal])
+        const env = 'dsl' in input ? undefined : localEnv()
+        const selected = ('provider' in input && input.provider) || configuredProvider(env) || 'auto'
+        const provider =
+          'dsl' in input ? new ScriptedStreamProvider([input.dsl]) : makeLive(selected, input.model, openCode, env)
+        const operator = new StreamOperator(tabs, provider)
+        record.operator = operator
+        record.state.status = 'running'
+        for (const instruction of record.pending.splice(0)) operator.steer(instruction)
+        const verbose = 'dsl' in input && input.verbose === true
+        const result = await operator
+          .run(
+            'task' in input ? input.task : '',
+            {
+              runId,
+              maxNodes: input.maxNodes,
+              maxLabelChars: input.maxLabelChars,
+              ids,
+              agentId,
+              assertOwner,
+              verbose,
+              signal: actionSignal,
+              validate,
+              ...('task' in input && { maxTurns: input.maxTurns, model: input.model }),
+              operations: tabOperations(agentId, actionSignal, reserve),
+            },
+            'dsl' in input,
+          )
+          .catch(error => {
+            if (current === connection) adapter.actionFailed?.(error)
+            current.signal.throwIfAborted()
+            throw error
+          })
+        actionSignal.throwIfAborted()
+        if ('dsl' in input)
+          return verbose || !input.compact
+            ? result
+            : {
+                status: result.status,
+                summary: result.summary,
+                aliases: result.aliases,
+                recovered: result.recovered,
+                recoveredPopups: result.recoveredPopups,
+                results: compactResults(result.results, ids),
+              }
+        return {
+          ...result,
+          runId,
+          providerUsed: provider instanceof AutoSession ? provider.providerUsed : canonicalProvider(selected),
+          fallbackReason: provider instanceof AutoSession ? provider.fallbackReason : undefined,
+        }
+      })
+      if ('dsl' in input) {
+        if (key) {
+          // Reserve synchronously, including in-flight operations and ambiguous failures.
+          requests.set(key, { digest, work })
+          const expire = () => {
+            setTimeout(() => requests.delete(key), 300_000).unref()
+          }
+          void work.then(expire, expire)
+        }
+        return work
+      }
+      streams.set(runId, record)
+      record.work = work
+        .then(
+          result => {
+            Object.assign(record.state, result)
+            return record.state
+          },
+          error => {
+            record.state.status = lifetime.aborted ? 'aborted' : 'failed'
+            if (!lifetime.aborted) {
+              if (error instanceof UncommittedNavigation || error instanceof ActionDisconnected) {
+                Object.assign(record.state, { error: error.message, code: error.code })
+              } else {
+                record.state.error = 'Stream operation failed'
+                if (error instanceof LiveError) record.state.code = error.code
+              }
+            }
+            if (!background && !lifetime.aborted) throw error
+            return record.state
+          },
+        )
+        .finally(() => {
+          record.operator = undefined
+          record.work = undefined
+          setTimeout(() => streams.delete(runId), 300_000).unref()
+        })
+      return background ? { runId } : record.work
+    }
+    if (path === '/tabs/open') {
+      const input = open.parse(body)
+      // Attach before the first navigation so the watcher sees the commit.
+      const tab = await adapter.openTab(input.profile, 'about:blank')
+      const { tabId } = tab
+      if (busy.has(tabId) || runs.has(tabId)) throw new HttpError(409, 'Tab operation in progress')
+      busy.add(tabId)
+      try {
+        // Reserve the new tab through navigation; start the requested TTL on success.
+        const lease = locks.claim(tabId, input.agentId, input.url === 'about:blank' ? input.ttlMs : 35000)
+        createdBy.set(tabId, input.agentId)
+        listen(tab)
+        if (input.url === 'about:blank') return lease
+        try {
+          const recovered = await ensureCommittedNavigation(
+            tab,
+            input.url,
+            'commit',
+            () => {
+              signal.throwIfAborted()
+              requireOwner(tabId, input.agentId)
+            },
+            () => failures(tabId),
+          )
+          return { ...locks.renew(tabId, input.agentId, input.ttlMs), recovered }
+        } catch (error) {
+          // Never propagate Playwright's URL-bearing error or leave an orphan.
+          locks.forceRelease(tabId)
+          await adapter.closeTab(tabId).catch(() => {})
+          if (error instanceof UncommittedNavigation) throw error
+          throw new HttpError(502, 'Initial navigation failed')
+        }
+      } finally {
+        busy.delete(tabId)
+      }
+    }
+    const all = /^\/agents\/([^/]+)\/release-all$/.exec(path)
+    if (all?.[1]) {
+      const owner = id.parse(decodeURIComponent(all[1]))
+      for (const run of streams.values()) if (run.agentId === owner && run.work) run.controller.abort()
+      return { released: locks.releaseAllForAgent(owner) }
+    }
+    const match = /^\/tabs\/([^/]+)\/(claim|release|close|snapshot|check-layout|check-ref|console|network)$/.exec(path)
+    if (!match?.[1]) throw new HttpError(404, 'Unknown route')
+    const tabId = id.parse(decodeURIComponent(match[1]))
+    const op = match[2]
+    const { agentId } = agent.parse(body)
+    await adapter.ensureConnected?.()
+    if (op === 'console' || op === 'network') {
+      requireOwner(tabId, agentId)
+      if (!diagnostics.has(tabId)) {
+        const tab = await adapter.getPageByTargetId(tabId)
+        requireOwner(tabId, agentId)
+        listen(tab)
+      }
+      const log = diagnostics.get(tabId)
+      if (!log) throw new HttpError(409, 'Tab diagnostics unavailable')
+      return op === 'console' ? log.console(readConsole.parse(body)) : log.network(readNetwork.parse(body))
+    }
+    if (busy.has(tabId) || runs.has(tabId)) throw new HttpError(409, 'Tab operation in progress')
+    busy.add(tabId)
+    try {
+      if (op === 'claim') {
+        const { ttlMs } = claim.parse(body)
+        if (!(await adapter.listTabs()).some(t => t.tabId === tabId)) throw new HttpError(404, 'Unknown tab')
+        locks.assertAvailable(tabId, agentId)
+        const tab = diagnostics.has(tabId) ? undefined : await adapter.getPageByTargetId(tabId)
+        const lease = locks.claim(tabId, agentId, ttlMs)
+        if (tab) listen(tab)
+        return lease
+      }
+      if (op === 'release') return { released: locks.release(tabId, agentId) }
+      locks.assertOwner(tabId, agentId)
+      if (op === 'close') {
+        await adapter.closeTab(tabId)
+        locks.forceRelease(tabId)
+        return { closed: true }
+      }
+      return await readTab(tabId, async tab => {
+        locks.assertOwner(tabId, agentId)
+        return readPage(tab)
+      })
+    } finally {
+      busy.delete(tabId)
+    }
+
+    async function readPage(tab: TabPage) {
+      if (op === 'check-layout') {
+        const layout = await tab.page.evaluate(measureLayout)
+        locks.assertOwner(tabId, agentId)
+        return layout
+      }
+      const state = await observation(tabId, tab)
+      locks.assertOwner(tabId, agentId)
+      if (op === 'check-ref') {
+        const input = check.parse(body)
+        const ref = state.registry.get(input.ref)
+        if (!ref) throw new HttpError(404, 'Unknown ref')
+        if (
+          ref.epoch !== state.watcher.epoch ||
+          (input.expectedEpoch !== undefined && input.expectedEpoch !== state.watcher.epoch)
+        ) {
+          return { ok: false, code: 'STALE_EPOCH' }
+        }
+        return { ok: true, signedRef: ref }
+      }
+      const options = snapshot.parse(body)
+      const epoch = state.watcher.epoch
+      const previous = state.previous
+      const current = await takeSnapshot(state.tab, state.registry, epoch, {
+        ...options,
+        scope: options.selector ? await scopeIds(state.tab.session, options.selector) : undefined,
+        previous: previous?.agentId === agentId ? previous.snapshot : undefined,
+      })
+      locks.assertOwner(tabId, agentId)
+      if (epoch !== state.watcher.epoch) throw new HttpError(409, 'STALE_EPOCH')
+      state.previous = { agentId, snapshot: current }
+      const events = tab.events?.report()
+      tab.events?.observed()
+      const diff = options.diff && previous?.agentId === agentId ? diffSnapshots(previous.snapshot, current) : undefined
+      if (!options.verbose)
+        return {
+          ...events,
+          epoch,
+          text: diff?.text ?? current.text.split('\n').slice(1).join('\n'),
+          hasCanvasOrEmptyInteractive: current.hasCanvasOrEmptyInteractive || undefined,
+          ...(!options.compact && { tabId, url: current.url }),
+        }
+      return { ...current, ...diff, ...events }
+    }
+  }
+
+  const server = createServer(async (req, res) => {
+    const controller = new AbortController()
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort()
+    })
+    res.setHeader('content-type', 'application/json; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    try {
+      res.end(JSON.stringify(await route(req, controller.signal)))
+    } catch (error) {
+      if (error instanceof LiveError) {
+        res.writeHead(502).end(JSON.stringify({ code: error.code, error: 'Stream operation failed' }))
+        return
+      }
+      if (error instanceof UncommittedNavigation || error instanceof ActionDisconnected) {
+        res.writeHead(502).end(JSON.stringify({ code: error.code, error: error.message }))
+        return
+      }
+      if (error instanceof TabLockedError) {
+        res.writeHead(423).end(
+          JSON.stringify({
+            error: error.message,
+            ownerId: error.ownerId,
+            remainingTtlMs: error.remainingTtlMs,
+          }),
+        )
+        return
+      }
+      const status =
+        error instanceof HttpError
+          ? error.status
+          : error instanceof LeaseRequiredError
+            ? 409
+            : error instanceof z.ZodError || error instanceof URIError || error instanceof SyntaxError
+              ? 400
+              : 502
+      res.writeHead(status).end(
+        JSON.stringify({
+          error:
+            error instanceof HttpError || error instanceof LeaseRequiredError
+              ? error.message
+              : status === 400
+                ? 'Invalid request'
+                : 'Broker operation failed',
+        }),
+      )
+    }
+  })
+  return {
+    server,
+    async stop() {
+      shutdown.abort()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await Promise.allSettled([...streams.values()].map(run => run.work))
+      streams.clear()
+      requests.clear()
+      unsubscribe?.()
+      checkingClose.clear()
+      locks.off('released', discard)
+      for (const log of diagnostics.values()) log.dispose()
+      diagnostics.clear()
+      await openCode.close()
+      for (const state of observations.values()) state.watcher.stop()
+      observations.clear()
+      await adapter.closeOpener?.()
+    },
+  }
+}
+
+export async function startDaemon() {
+  const port = Number(process.env.PORT ?? 9340)
+  const adapter = await CdpBroker.connect()
+  const daemon = createDaemon(adapter)
+  daemon.server.listen(port, '127.0.0.1', () => {
+    const address = daemon.server.address()
+    if (address && typeof address === 'object') console.log(`Skydive Browser: http://127.0.0.1:${address.port}`)
+  })
+  const shutdown = async () => {
+    await daemon.stop()
+    await adapter.disconnect()
+  }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
+}
+
+if (isMain(import.meta)) await startDaemon()

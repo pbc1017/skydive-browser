@@ -1,0 +1,282 @@
+import { accessSync, constants, statSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { providers } from '../config/env.ts'
+import { AnthropicLiveSession } from './anthropic-session.ts'
+import { type FinishReason, finishReason, type StreamChunk } from './dsl-parser.ts'
+import {
+  GeminiLiveSession,
+  LiveError,
+  type LiveSession,
+  OpenAIRealtimeLiveSession,
+  OpenAIResponsesLiveSession,
+  OpenCodeServeLiveSession,
+  openCodeModel,
+} from './live-session.ts'
+import { compatibleConfig, OpenAICompatibleLiveSession } from './openai-compatible-session.ts'
+import type { OpenCodeServer } from './opencode-server.ts'
+
+export * from './live-session.ts'
+export { openAICompatibleConfigured } from './openai-compatible-session.ts'
+export { AnthropicLiveSession, OpenAICompatibleLiveSession }
+
+export type Provider = (typeof providers)[number]
+
+export function canonicalProvider(provider: Provider) {
+  if (provider === 'openai' || provider === 'terra') return 'openai-responses'
+  if (provider === 'claude') return 'anthropic'
+  if (provider === 'chat-completions') return 'openai-compatible'
+  return provider
+}
+
+function autoProvider(env: NodeJS.ProcessEnv) {
+  if (env.OPENAI_API_KEY) return 'openai-responses'
+  if (env.ANTHROPIC_API_KEY) return 'anthropic'
+  if (env.GEMINI_API_KEY) return 'gemini'
+  if (env.OPENAI_COMPATIBLE_BASE_URL) return 'openai-compatible'
+}
+
+function hasOpenCode(env: NodeJS.ProcessEnv) {
+  if (env.OPENCODE_BIN || env.SKYDIVE_BROWSER_OPENCODE_FALLBACK === '1') return true
+  // Spreading process.env into a plain object loses Windows' case-insensitive lookup.
+  const searchPath = process.platform === 'win32' ? (env.PATH ?? env.Path) : env.PATH
+  return searchPath?.split(delimiter).some(dir => {
+    if (!dir) return false
+    const path = join(dir, process.platform === 'win32' ? 'opencode.exe' : 'opencode')
+    try {
+      accessSync(path, constants.X_OK)
+      return statSync(path).isFile()
+    } catch {
+      return false
+    }
+  })
+}
+
+export function liveProvider(
+  provider: Provider = 'auto',
+  model?: string,
+  server?: OpenCodeServer,
+  env = process.env,
+): LiveSession {
+  const selected = canonicalProvider(provider)
+  if (selected === 'auto') {
+    const name = autoProvider(env)
+    return new AutoSession({
+      primary: name && { name, session: liveProvider(name, model, server, env) },
+      opencode: !name || hasOpenCode(env) ? new OpenCodeServeLiveSession(openCodeModel(env), server) : undefined,
+    })
+  }
+  if (selected === 'openai-realtime')
+    return new OpenAIRealtimeLiveSession({ model: model ?? env.OPENAI_REALTIME_MODEL, apiKey: env.OPENAI_API_KEY })
+  if (selected === 'openai-responses')
+    return new OpenAIResponsesLiveSession({
+      model: model ?? env.OPENAI_RESPONSES_MODEL,
+      apiKey: env.OPENAI_API_KEY,
+      baseUrl: env.OPENAI_BASE_URL,
+    })
+  if (selected === 'anthropic') return new AnthropicLiveSession({ model }, env)
+  if (selected === 'openai-compatible') return new OpenAICompatibleLiveSession({ model }, env)
+  if (selected === 'gemini') return new GeminiLiveSession({ model, apiKey: env.GEMINI_API_KEY })
+  return new OpenCodeServeLiveSession(model ?? openCodeModel(env), server)
+}
+
+export class ProviderInterrupted extends Error {}
+
+interface Tiers {
+  primary?: { name: NonNullable<ReturnType<typeof autoProvider>>; session: LiveSession }
+  responses?: LiveSession
+  opencode?: LiveSession
+}
+export class AutoSession implements LiveSession {
+  private active: LiveSession
+  private readonly tiers: Tiers
+  private closed = false
+  fallbackReason?: string
+  get providerUsed() {
+    return this.active === this.tiers.opencode ? 'opencode' : (this.tiers.primary?.name ?? 'openai-responses')
+  }
+  get usesMessageHistory() {
+    return this.active.usesMessageHistory
+  }
+  get canFallback() {
+    return !!this.tiers.opencode && this.active !== this.tiers.opencode
+  }
+  get stats() {
+    return this.active.stats
+  }
+
+  constructor(tiers: Tiers) {
+    this.tiers = tiers
+    const first = tiers.primary?.session ?? tiers.responses ?? tiers.opencode
+    if (!first) throw new Error('No provider available')
+    this.active = first
+    if (first === tiers.opencode) this.fallbackReason = 'missing_key'
+  }
+  private async advance(error: unknown) {
+    const reason = error instanceof LiveError ? error.code : 'connection'
+    if (!['authentication', 'quota', 'connection', 'timeout'].includes(reason)) throw error
+    const next = this.tiers.opencode
+    if (this.closed || !next || this.active === next) throw error
+    this.fallbackReason = reason
+    await this.active.close()
+    if (this.closed) throw error
+    this.active = next
+    await this.connect()
+  }
+  async connect() {
+    try {
+      await this.active.connect()
+    } catch (error) {
+      await this.advance(error)
+    }
+  }
+  async reconnect(error?: unknown) {
+    if (this.active !== this.tiers.opencode) return this.advance(error)
+    if (this.active.reconnect) return this.active.reconnect()
+    await this.active.cancel()
+    await this.active.connect()
+  }
+  pushObservation(text: string, image?: string) {
+    return this.active.pushObservation(text, image)
+  }
+  pushSteer(text: string) {
+    return this.active.pushSteer(text)
+  }
+  async *streamResponse(signal?: AbortSignal) {
+    try {
+      yield* this.active.streamResponse(signal)
+    } catch (error) {
+      if (signal?.aborted || !this.canFallback) throw error
+      throw new ProviderInterrupted('Provider interrupted', { cause: error })
+    }
+  }
+  cancel() {
+    return this.active.cancel()
+  }
+  close() {
+    this.closed = true
+    return this.active.close()
+  }
+}
+
+export type { StreamChunk }
+export interface StreamOptions {
+  signal?: AbortSignal
+  model?: string
+}
+export interface StreamingProvider {
+  readonly tokens?: unknown[]
+  stream(prompt: string, opts?: StreamOptions): AsyncIterable<StreamChunk>
+}
+
+export class ScriptedStreamProvider implements StreamingProvider {
+  private chunks: (string | { text: string; delayMs?: number; finishReason?: FinishReason })[]
+  constructor(chunks: ScriptedStreamProvider['chunks']) {
+    this.chunks = chunks
+  }
+  async *stream(_prompt: string, { signal }: StreamOptions = {}) {
+    for (const [seq, item] of this.chunks.entries()) {
+      signal?.throwIfAborted()
+      if (typeof item !== 'string' && item.delayMs) await delay(item.delayMs, undefined, { signal })
+      yield {
+        seq,
+        text: typeof item === 'string' ? item : item.text,
+        finishReason: typeof item === 'string' ? undefined : item.finishReason,
+      }
+      if (typeof item !== 'string' && item.finishReason) return
+    }
+    yield { seq: this.chunks.length, text: '', finishReason: 'completed' as const }
+  }
+}
+
+async function* sse(url: string, headers: Record<string, string>, body: object, signal?: AbortSignal) {
+  const response = await fetch(url, {
+    method: 'POST',
+    signal,
+    headers: { ...headers, 'content-type': 'application/json', accept: 'text/event-stream' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok || !response.body) throw new Error(`Provider HTTP ${response.status}`)
+  const input = Readable.from(response.body)
+  const lines = createInterface({ input, crlfDelay: Infinity })
+  let data: string[] = []
+  let id: string | undefined
+  const events = new Map<string, string>()
+  try {
+    for await (const line of lines) {
+      if (line.startsWith('id:')) id = line.slice(3).trimStart()
+      if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
+      if (line) continue
+      const eventId = id
+      id = undefined
+      if (!data.length) continue
+      const payload = data.join('\n')
+      data = []
+      if (eventId) {
+        const previous = events.get(eventId)
+        if (previous !== undefined && previous !== payload) throw new Error('Conflicting SSE event')
+        if (previous !== undefined) continue
+        events.set(eventId, payload)
+      }
+      if (payload === '[DONE]') return
+      const event = JSON.parse(payload)
+      if (event.error) throw new Error('Provider stream error')
+      yield event
+    }
+    if (data.length) throw new Error('Truncated SSE event')
+  } finally {
+    lines.close()
+    input.destroy()
+  }
+}
+
+export class OpenAICompatibleStreamProvider implements StreamingProvider {
+  readonly tokens: unknown[] = []
+  private env: NodeJS.ProcessEnv
+  constructor(env = process.env) {
+    this.env = env
+  }
+  async *stream(prompt: string, { signal, model: override }: StreamOptions = {}) {
+    const config = compatibleConfig({ model: override }, this.env)
+    if (!config) throw new LiveError('authentication')
+    const { url, headers, model } = config
+    let seq = 0
+    let reason: FinishReason = 'interrupted'
+    for await (const event of sse(
+      url,
+      headers,
+      { model, stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: prompt }] },
+      signal,
+    )) {
+      if (event.usage) this.tokens.push(event.usage)
+      const text = event.choices?.[0]?.delta?.content
+      if (event.choices?.[0]?.finish_reason) reason = finishReason(event.choices[0].finish_reason)
+      if (typeof text === 'string' && text) yield { seq: seq++, text }
+    }
+    yield { seq, text: '', finishReason: reason }
+  }
+}
+
+export class GeminiStreamProvider implements StreamingProvider {
+  async *stream(prompt: string, { signal, model = 'gemini-2.5-flash' }: StreamOptions = {}) {
+    const key = process.env.GEMINI_API_KEY
+    if (!key) throw new Error('Missing GEMINI_API_KEY')
+    let seq = 0
+    let reason: FinishReason = 'interrupted'
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
+    for await (const event of sse(
+      url,
+      { 'x-goog-api-key': key },
+      { contents: [{ role: 'user', parts: [{ text: prompt }] }] },
+      signal,
+    )) {
+      if (event.candidates?.[0]?.finishReason) reason = finishReason(event.candidates[0].finishReason)
+      for (const part of event.candidates?.[0]?.content?.parts ?? []) {
+        if (!part.thought && typeof part.text === 'string') yield { seq: seq++, text: part.text }
+      }
+    }
+    yield { seq, text: '', finishReason: reason }
+  }
+}

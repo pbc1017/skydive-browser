@@ -1,0 +1,302 @@
+# Skydive Browser
+
+Automate Chrome or Chromium from an MCP client or the CLI while you keep using your browser. Run a known sequence without an API key, or let a model navigate several background tabs and act as each line of its response arrives.
+
+```text
+MCP client / CLI
+       │
+       ▼
+Local daemon ── tab leases ──┬─ run_dsl     → supplied actions ─┐
+                             └─ stream_task → model text stream ┤
+                                                                ▼
+ Chrome / Chromium ◀── CDP + Playwright ◀── one queue per tab
+       │
+       └── AX snapshot → diffs + occasional ruled images → client / model
+```
+
+[Quick start](#quick-start-1-minute-setup) · [Benchmarks](#reproducible-benchmarks) · [DSL](#dsl-reference) · [Agent skill](skills/skydive-browser/SKILL.md)
+
+## Inspired by OpenAI Skydive: What We Adopted & How We Differ
+
+**What we adopted:** line-by-line execution as tokens arrive. A single line such as `t1@v3 click e2` is a complete action. A response can batch several actions across tabs, and the first can run while the model writes the rest. Use `stream_steer` to redirect a running task or `stream_abort` to stop it.
+
+**How Skydive Browser differs:**
+
+- **Accessibility diffs first.** The model gets an accessibility (AX) snapshot, then only changes. Small edits can cost far fewer input tokens than continuous video. IDs, table cells and logs exposed as AX text bypass OCR entirely, eliminating OCR transcription errors on that path. Coverage depends on what the page exposes.
+- **Pixels on demand.** For canvas, WebGL and other non-AX controls, inspect a screenshot with CSS-pixel rulers, then click, drag, scroll or type. A sparse or stalled AX view triggers automatic visual fallback.
+- **Parallel background tabs.** Agents lease tabs and dispatch input through CDP. They can work simultaneously without moving your mouse or switching focus to a single foreground screen.
+- **Provider choice.** The default model path uses standard text streaming over server-sent events (SSE) at `/v1/responses`. OpenCode, OpenAI Realtime and Gemini Live feed the same action parser.
+- **Privacy by default.** The broker attaches to selected tabs. AX snapshots automatically exclude password fields and their protected descendants. Screenshots and page scripts need separate care.
+
+## Comparison with Existing Browser Automation Approaches
+
+Typical trade-offs by execution style. Individual tools support several modes; the benchmark below measures only Skydive Browser's AX diff.
+
+| Approach                                   | Latency                                       | Token efficiency                         | Multi-agent concurrency                 | Non-DOM / canvas coverage             | Setup complexity                  |
+| ------------------------------------------ | --------------------------------------------- | ---------------------------------------- | --------------------------------------- | ------------------------------------- | --------------------------------- |
+| Tool-call MCP (Playwright MCP / Stagehand) | Often a round trip per tool call              | Depends on snapshot and result size      | Client manages pages or sessions        | Screenshots and coordinate tools vary | Configure server or SDK           |
+| Raw CDP / REPL scripts                     | Low for scripted batches                      | No model required; caller filters output | Script manages targets and locks        | Direct screenshot and input APIs      | Write scripts, waits and recovery |
+| Visual / Computer Use (CUA) agents         | Capture and inference per visual step         | Repeated image inputs                    | Typically one active screen per session | Works from visible pixels             | Set up a desktop and vision model |
+| **Skydive Browser**                        | **Batch or start on the first complete line** | **AX diffs; images as needed**           | **Leases and per-tab queues**           | **Ruled crops and coordinate input**  | **CDP plus a plugin, MCP or CLI** |
+
+## Reproducible Benchmarks
+
+From a checkout with Node.js 22.18.0 or newer:
+
+```sh
+npm ci
+npm run bench
+```
+
+The [local fixture](src/bench.ts) flips one checkbox in a 1,000-node snapshot. It times `diffSnapshots` after constructing both snapshots. No browser, model or API key is involved.
+
+| One local run                  |       Result |
+| ------------------------------ | -----------: |
+| Full snapshot (`fullBytes`)    | 56,781 bytes |
+| Update (`diffBytes`)           |     57 bytes |
+| Diff computation (`elapsedMs`) |    6.0525 ms |
+
+The entire update was:
+
+```text
+~ e501 checkbox "Item 500" [landmark=main] [checked=true]
+```
+
+Expect timing to vary. The byte counts measure UTF-8 text size; model token usage, browser latency and OCR accuracy are outside this benchmark.
+
+## Quick Start (1-Minute Setup)
+
+You need Node.js ≥ 22.18.0, npm, Git and Chrome or Chromium. Launch the browser, then choose **one** of the plugin, MCP or CLI paths. The `npx` commands use `--allow-git=root` so npm 12 can fetch this repository. Leave npm lifecycle scripts enabled for the TypeScript build.
+
+### 1. Launch Chrome or Chromium with CDP
+
+Use a dedicated data directory. Keep both the Chrome DevTools Protocol (CDP) endpoint and the daemon on loopback: clients that can reach them can control the browser.
+
+**macOS (Chrome)**
+
+```sh
+open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$(mktemp -d)"
+```
+
+**Linux (Chromium; substitute `google-chrome` if needed)**
+
+```sh
+chromium --remote-debugging-port=9222 --user-data-dir="$(mktemp -d)" &
+```
+
+**Windows (PowerShell, Chrome)**
+
+```powershell
+$chrome = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) |
+  ForEach-Object { Join-Path $_ 'Google\Chrome\Application\chrome.exe' } |
+  Where-Object { Test-Path $_ } | Select-Object -First 1
+$profileDir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+& $chrome --remote-debugging-port=9222 "--user-data-dir=$profileDir"
+```
+
+The default endpoint is `http://127.0.0.1:9222`. Override `SKYDIVE_BROWSER_CDP_URL` in the daemon environment for another HTTP or browser WebSocket endpoint. MCP starts the daemon at `http://127.0.0.1:9340` on first use. For a custom port, set `PORT` on the daemon and `SKYDIVE_BROWSER_DAEMON_URL` on clients.
+
+### 2. Install as a Plugin
+
+Both plugins include the [skill](skills/skydive-browser/SKILL.md) and start the MCP server with `npx` from GitHub. Get the plugin directory:
+
+```sh
+git clone https://github.com/pbc1017/skydive-browser.git
+```
+
+| Client      | Run from the parent directory                                    |
+| ----------- | ---------------------------------------------------------------- |
+| Antigravity | `agy plugin install ./skydive-browser`                           |
+| Claude Code | `claude --plugin-dir ./skydive-browser` (loads for this session) |
+
+Try: **“Open example.org in a background tab, list its links, then close the tab.”**
+
+### 3. Configure MCP
+
+Skip this step if you loaded a plugin. For a standalone stdio server, run the line for your client:
+
+```sh
+# Antigravity
+agy mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser skydive-browser-mcp
+# Claude Code
+claude mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser skydive-browser-mcp
+# OpenCode
+opencode mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser skydive-browser-mcp
+# Codex
+codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser skydive-browser-mcp
+```
+
+**Cursor:** merge this into `.cursor/mcp.json` in your project. The same entry works in Antigravity's `mcp_config.json` and Claude Code's `.mcp.json`.
+
+```json
+{
+  "mcpServers": {
+    "skydive-browser": {
+      "command": "npx",
+      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser", "skydive-browser-mcp"]
+    }
+  }
+}
+```
+
+**Local checkout:** use this option if your MCP client cannot start `npx` (for example, a Windows client that cannot launch `.cmd` files). Run `npm ci` in the cloned repository to build `dist/`. Print the absolute path with `node -p "require('node:path').resolve('dist/mcp.js')"`. In a client command above, replace everything after `--` with `node "YOUR_ABSOLUTE_PATH"`. For JSON clients, substitute the path below, using forward slashes on Windows:
+
+```json
+{
+  "mcpServers": {
+    "skydive-browser": {
+      "command": "node",
+      "args": ["/absolute/path/to/skydive-browser/dist/mcp.js"]
+    }
+  }
+}
+```
+
+### 4. CLI Quick Start
+
+Build the CLI from a checkout and start the daemon if MCP hasn't already started it:
+
+```sh
+git clone https://github.com/pbc1017/skydive-browser.git
+cd skydive-browser
+npm ci
+node dist/cli.js daemon
+```
+
+In another terminal in the same directory, read a page and close the temporary tab (Bash or Zsh):
+
+```sh
+node dist/cli.js status
+node dist/cli.js dsl --agent demo <<'DSL'
+open https://example.org
+t1 snapshot
+t1 close
+DSL
+```
+
+In PowerShell:
+
+```powershell
+"open https://example.org`nt1 snapshot`nt1 close" | node dist/cli.js dsl --agent demo
+```
+
+To explore with a [provider](#providers), leave the tab open and run `node dist/cli.js stream --agent demo 'Summarize the links on this page'`. For a `skydive-browser` command on your `PATH`, run `npm install -g .` from the built checkout and keep that directory in place.
+
+## Multi-Agent Leases
+
+Each MCP session gets its own agent ID. Give concurrent CLI users distinct `--agent` values.
+
+1. `tab_open` opens and leases a background tab. For an existing tab, use `tab_list` to find its exact `tabId`, then `tab_claim`. Listing does not attach to pages.
+2. Pass `tabIds` in `t1`, `t2`, … order, or repeat `--tab TARGET_ID` in the CLI. Omitting the list selects all your leases. Actions run in order within a tab and concurrently across independent tabs.
+3. Renew with `tab_claim` before expiry (default 60 seconds, configurable via `ttlMs`). On a `409` or `423` lease conflict, wait or use another tab.
+4. `tab_release` leaves the tab open. Use `tab_close` for temporary tabs you own. MCP shutdown releases leases. Leases coordinate cooperating agents; they provide no authentication or separate cookie stores.
+
+## DSL Reference
+
+Use `run_dsl` for deterministic batches. Put one action per line in `dsl`; `open` assigns the next alias. Use `tab_snapshot` to find each element ref (`e2`) and navigation epoch (`v3`). The optional `@v3` guard rejects a command if the page has moved on.
+
+```text
+t1@v3 type e2 "release notes"
+t1@v3 press e2 Enter
+t2@v1 snapshot Downloads
+```
+
+Use `stream_task` when each observation determines what to do next. Supply `task`, `tabIds` and a stopping condition. With `async: true`, pass the returned `runId` to `stream_status`, `stream_steer` or `stream_abort`. Aborting cannot undo dispatched actions. The model verifies the result before sending `done <summary>` in a separate turn.
+
+| Task              | Example lines                                                                                                       |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Navigate          | `open https://example.org` · `t1 goto https://example.org` · `t1 back` · `t1 forward` · `t1 reload`                 |
+| Inspect           | `t1 snapshot` · `t1 snapshot Search` · `t1 check_layout` · `t1 wait button.ready` · `t1 wait 250`                   |
+| Interact          | `t1 click e1` · `t1 hover e2` · `t1 drag e2 e3` · `t1 scroll e4 down 500`                                           |
+| Fill              | `t1 type e2 "hello"` · `t1 press e2 Enter` · `t1 select e3 "Blue"` · `t1 upload e4 "/path/to/file"`                 |
+| Native dialogs    | `t1 dialog accept` · `t1 dialog accept "Ada"` · `t1 dialog dismiss`                                                 |
+| Downloads         | `t1 wait_download` · `t1 wait_download 5000`                                                                        |
+| Visual inspection | `t1 peek` · `t1 peek e2` · `t1 peek #chart` · `t1 peek_xy 100 200 300 150`                                          |
+| Coordinates       | `t1 click_xy 120 245 double` · `t1 hover_xy 120 245` · `t1 drag_xy 10 20 100 200` · `t1 scroll_xy 120 245 down 500` |
+| Focused input     | `t1 click_xy 120 245` followed by `t1 type_text "hello"`                                                            |
+| JavaScript        | `t1 eval document.title` · `t1 eval await Promise.resolve(document.title)`                                          |
+| Cleanup           | `t1 close` (only tabs created by this agent)                                                                        |
+
+**Native dialogs:** arm the next alert, confirm, prompt or beforeunload on that tab **before** the triggering action. Each choice applies once. Unarmed dialogs are dismissed and reported.
+
+**Downloads:** put `wait_download` **after** the click in the same batch. It consumes one download from that tab, even if already complete. Check the filename, final state, sanitized URL and path when available. The browser keeps its save settings. The default timeout is 10,000 ms (range 500–30,000); `DOWNLOAD_TIMEOUT` stops that tab's batch.
+
+**Async eval:** promises and top-level `await` are supported. JSON results are limited to 16 KiB. AX can include offscreen text; use `getBoundingClientRect()` to check viewport intersection when visibility matters.
+
+### AX Diffs and Automatic Visual Fallback
+
+`tab_snapshot` supports `query`, a main-document CSS `selector` and `diff: true`. The first view is full; subsequent diffs mark `+` additions, `~` changes and `-` removals, or return `(no change)`. Streaming does this automatically. Reconnecting resets the baseline.
+
+`stream_task` captures a ruled image when a page has no interactive AX controls, once per document or URL. It crops to a canvas when present. Two missing, obstructed or unchanged `click`, `type`, `select` or `hover` attempts trigger a viewport image on the next turn. Identical images are suppressed per tab.
+
+Request `peek` for a viewport, ref or selector, or `peek_xy x y width height` for a closer crop. Both return JPEGs with viewport and clip geometry. Use the ruler labels directly as **viewport CSS pixels**, even on a scaled crop. Refresh after scrolling and peek again to verify visual changes.
+
+## Playwright Actionability & Safety
+
+Refs pin specific nodes, including controls in nested and cross-origin frames. Playwright waits for actionability and can use a visible label for a hidden checkbox or radio. The default AX budget is 150 nodes; clipping a ref does not retire it.
+
+- On `STALE_EPOCH`, `AMBIGUOUS_OR_MISSING` or `OCCLUDED_BY_OVERLAY`, inspect the latest state and replan dropped actions. Use `tab_console`, `tab_network` and `tab_check_layout` for diagnostics.
+- The broker retries reads after a disconnect and avoids replaying uncertain mutations. Verify writes before retrying. Reuse a `run_dsl` `requestId` only for an identical request.
+- **Commands execute immediately.** Confirm irreversible actions with the user before dispatch. Legacy `allowDestructive` and `approvalTokens` fields are ignored. `eval` executes page code; `upload` can send local files and requires an absolute path to a regular file outside protected locations.
+- Never read password fields or credentials. AX redaction does not cover arbitrary scripts or images. Streaming shares observations, input values and captures with the provider. Limit it to authorized tabs.
+
+## Providers
+
+Direct DSL runs require no provider. For streaming, set `SKYDIVE_BROWSER_PROVIDER` or override `provider` and `model` per task. The default `auto` checks `OPENAI_API_KEY` (Responses), `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, then `OPENAI_COMPATIBLE_BASE_URL`, in that order. Otherwise it tries local OpenCode. When available, OpenCode also handles authentication, quota, connection or timeout failures in `auto`. Inspect `providerUsed` and `fallbackReason` in the result.
+
+| Provider                                | Transport and default                     | Configuration                                                                                                       |
+| --------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `openai`, `openai-responses`, `terra`   | `/v1/responses` text SSE, `gpt-6.1-terra` | `OPENAI_API_KEY`, `OPENAI_RESPONSES_MODEL`, `OPENAI_BASE_URL`                                                       |
+| `anthropic`, `claude`                   | Messages SSE, `claude-haiku-4-5`          | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`)                  |
+| `openai-compatible`, `chat-completions` | Chat Completions SSE, `gpt-4o-mini`       | `OPENAI_COMPATIBLE_BASE_URL` (required), `OPENAI_COMPATIBLE_API_KEY`, `OPENAI_COMPATIBLE_MODEL`                     |
+| `opencode`                              | OpenCode Serve, `openai/gpt-6.1-terra`    | `SKYDIVE_BROWSER_OPENCODE_MODEL` (`provider/model`, also used for fallback), `opencode` on `PATH` or `OPENCODE_BIN` |
+| `openai-realtime`                       | WebSocket, `gpt-realtime-2.1-mini`        | `OPENAI_API_KEY`, `OPENAI_REALTIME_MODEL`                                                                           |
+| `gemini`                                | Gemini Live                               | `GEMINI_API_KEY`                                                                                                    |
+
+The daemon reads `.config/skydive-browser/env` under your home directory or the file at `SKYDIVE_BROWSER_ENV_FILE`. Process environment values take precedence. On macOS or Linux with Bash, run `scripts/save-key.sh ANTHROPIC_API_KEY` from a checkout for a hidden prompt. It also accepts `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENAI_COMPATIBLE_API_KEY`. `--clipboard` reads and clears the clipboard using macOS clipboard tools, Wayland's `wl-clipboard`, `xclip` or `xsel`. On Windows, set environment variables or edit the env file directly and restrict its permissions to your account.
+
+For example, set these values in the daemon's env file (choose one setup):
+
+```dotenv
+# Claude: save ANTHROPIC_API_KEY first
+SKYDIVE_BROWSER_PROVIDER=anthropic
+
+# OpenRouter: save OPENAI_COMPATIBLE_API_KEY first
+SKYDIVE_BROWSER_PROVIDER=openai-compatible
+OPENAI_COMPATIBLE_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_COMPATIBLE_MODEL=openai/gpt-4o-mini
+
+# Ollama: use an installed model
+SKYDIVE_BROWSER_PROVIDER=openai-compatible
+OPENAI_COMPATIBLE_BASE_URL=http://127.0.0.1:11434/v1
+OPENAI_COMPATIBLE_MODEL=llama3.2
+```
+
+`openai-compatible` appends `/chat/completions` to its HTTP(S) base URL. Set `OPENAI_COMPATIBLE_API_KEY` for remote endpoints. The key is optional on loopback (`localhost`, `127.0.0.1` or `[::1]`). This provider never reads `OPENAI_BASE_URL` or `OPENAI_API_KEY`. With only an official OpenAI key, `/health` reports `openai: true` and `openaiCompatible: false`. Use a vision-capable model for JPEG peeks.
+
+## Advanced: Optional Browser Host Hooks
+
+Standard Chromium needs no hooks. Omit `profile` to open in the default context or list all contexts. Custom Chromium hosts can map names to browser contexts and provide a tab opener.
+
+Use executable paths without shell arguments. On Windows, use native executables or Node.js scripts (`.js`, `.cjs`, `.mjs`) for the hooks and `OPENCODE_BIN`. If your OpenCode installation provides a command shim, point `OPENCODE_BIN` at the underlying executable.
+
+- `SKYDIVE_BROWSER_PROFILES`: a static JSON map, e.g. `{"qa":"context-id"}`. Profile names match `[a-zA-Z0-9_-]{1,64}`. Use `open qa https://example.org` to select one.
+- `SKYDIVE_BROWSER_PROFILE_RESOLVER`: executable that prints the same JSON once per CDP connection when no static map is set.
+- `SKYDIVE_BROWSER_TAB_OPENER`: persistent executable for named contexts. Read one JSON line such as `{"profile":"qa","url":"about:blank"}` and reply with `{"targetId":"new-page-id"}` plus a newline. Reserve stdout for replies. The broker verifies the new target and its context before attaching.
+
+## Development & AI-Native Checks
+
+See [AGENTS.md](AGENTS.md) for architecture, safety invariants and how to add a DSL action. `npm ci` installs dependencies and builds `dist/`.
+
+| Command                                             | Checks                                                                |
+| --------------------------------------------------- | --------------------------------------------------------------------- |
+| `npm run check`                                     | Biome, full typecheck, clean build and fast tests                     |
+| `npm run test:fast`                                 | Unit tests and scripted providers, no browser or API key              |
+| `npx playwright-core install chromium --only-shell` | Install the pinned headless browser for the following checks          |
+| `npm run test:browser`                              | Chromium actionability, frames, dialogs and visual feedback           |
+| `npm run integration`                               | Disposable Chromium, local CDP, HTTP, downloads and concurrent agents |
+| `node .github/smoke.mjs`                            | Source and built CLI, daemon and MCP entrypoints                      |
+
+`npm test` runs both fast and browser tests. `npm run bench:models` and `npm run bench:realtime` use live providers and may incur charges. Set `OPENCODE_BENCH_MODELS` to a comma-separated list of OpenCode model IDs for `bench:models`.
+
+[MIT License](LICENSE)

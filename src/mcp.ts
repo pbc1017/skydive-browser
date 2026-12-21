@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { extname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { z } from 'zod'
+import { request } from './client.ts'
+import { configuredProvider, providers } from './config/env.ts'
+import { consoleOptions, networkOptions } from './observation/diagnostics.ts'
+import { isMain } from './shared/entrypoint.ts'
+import { profilePattern } from './types.ts'
+
+export async function ensureDaemon() {
+  const signal = AbortSignal.timeout(5000)
+  const local = 'http://127.0.0.1:9340'
+  const base = new URL(process.env.SKYDIVE_BROWSER_DAEMON_URL ?? local)
+  let started = false
+  while (true) {
+    try {
+      const health = JSON.parse(await request('/health', undefined, signal))
+      if (health?.ok !== true) throw new Error('Unexpected skydive-browser health response')
+      return
+    } catch (error) {
+      if (
+        base.origin !== local ||
+        !(error instanceof Error) ||
+        (error.cause as NodeJS.ErrnoException | undefined)?.code !== 'ECONNREFUSED'
+      )
+        throw error
+      if (!started) {
+        const cli = join(import.meta.dirname, `cli${extname(import.meta.filename)}`)
+        const child = spawn(process.execPath, [cli, 'daemon'], {
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+          env: { ...process.env, PORT: base.port },
+        })
+        await once(child, 'spawn')
+        child.unref()
+        started = true
+      }
+      try {
+        await delay(100, undefined, { signal })
+      } catch {
+        throw error
+      }
+    }
+  }
+}
+
+export async function startMcp() {
+  await ensureDaemon()
+  const agentId = `mcp-${randomUUID()}`
+  const server = new McpServer({ name: 'skydive-browser', version: '0.1.0' })
+  const profile = z.string().regex(profilePattern).optional()
+  const tabId = z.string().regex(/^[\w-]+$/)
+  const ttlMs = z.int().positive().optional()
+  const target = { tabId }
+  const output = { compact: z.boolean().default(true), verbose: z.boolean().optional() }
+  const budget = { maxNodes: z.int().min(1).max(2000).optional(), maxLabelChars: z.int().min(1).max(2048).optional() }
+  const runId = z.uuid()
+  const batch = {
+    ...budget,
+    tabIds: z
+      .array(tabId)
+      .min(1)
+      .optional()
+      .describe('Leased target IDs in t1, t2, ... order. Defaults to all owned tabs.'),
+    allowDestructive: z.boolean().optional().describe('Legacy field; ignored.'),
+    approvalTokens: z.array(z.string()).optional().describe('Legacy field; ignored.'),
+  }
+  const tools = [
+    ['tab_list', 'List browser tabs without attaching.', { profile }, 'list'],
+    ['tab_open', 'Open and lease a background tab.', { profile, url: z.string(), ttlMs }, 'open'],
+    ['tab_claim', 'Claim a tab or renew its lease.', { tabId, ttlMs }, 'claim'],
+    ['tab_release', 'Release a lease; leave the tab open.', target, 'release'],
+    ['tab_close', 'Close an owned tab.', target, 'close'],
+    [
+      'tab_snapshot',
+      'Read AX refs and epoch. Optionally return only changes.',
+      {
+        tabId,
+        ...output,
+        ...budget,
+        selector: z.string().optional(),
+        query: z.string().optional(),
+        diff: z.boolean().optional(),
+      },
+      'snapshot',
+    ],
+    ['tab_check_layout', 'Measure horizontal overflow.', target, 'check-layout'],
+    [
+      'tab_console',
+      'Read recent console messages and page errors for this lease.',
+      { tabId, ...consoleOptions },
+      'console',
+    ],
+    [
+      'tab_network',
+      'Read HTTP(S) metadata. Failures include HTTP 4xx/5xx and transport errors.',
+      {
+        tabId,
+        ...networkOptions,
+      },
+      'network',
+    ],
+    [
+      'run_dsl',
+      'Execute newline DSL: open [profile] URL, t1@v1 click e2, t1 press e3 Enter, t1 close (created tabs only).',
+      {
+        ...batch,
+        ...output,
+        dsl: z.string().min(1),
+        requestId: z.string().trim().min(1).max(256).optional().describe('Reuse only when retrying the same request.'),
+      },
+      'dsl',
+    ],
+    [
+      'stream_task',
+      'Stream DSL with auto (optional OpenCode fallback), openai, anthropic, gemini, openai-compatible, openai-realtime or opencode.',
+      {
+        ...batch,
+        task: z.string().min(1),
+        provider: z.enum(providers).optional(),
+        model: z.string().optional(),
+        maxTurns: z.int().min(1).max(20).optional().describe('Turn limit (default: 10).'),
+        async: z.boolean().optional(),
+      },
+      'stream',
+    ],
+    ['stream_steer', 'Interrupt and redirect an active stream.', { runId, instruction: z.string().min(1) }, 'steer'],
+    ['stream_abort', 'Stop an active stream.', { runId }, 'abort'],
+    ['stream_status', 'Read stream progress or final results.', { runId }, 'status'],
+  ] as const
+  const pending = new Set<Promise<string>>()
+  const lifetime = new AbortController()
+  let closing = false
+  for (const [name, description, schema, op] of tools) {
+    const inputSchema: Record<string, z.ZodType> = schema
+    server.registerTool(name, { description, inputSchema }, async (input, { signal }) => {
+      const { tabId, runId, ...body } = input
+      if (op === 'stream') body.provider ??= configuredProvider()
+      const path =
+        op === 'list'
+          ? `/tabs${body.profile ? `?profile=${body.profile}` : ''}`
+          : op === 'open'
+            ? '/tabs/open'
+            : op === 'dsl' || op === 'stream'
+              ? `/${op}`
+              : op === 'status'
+                ? `/stream/${runId}?agentId=${agentId}`
+                : op === 'steer' || op === 'abort'
+                  ? `/stream/${runId}/${op}`
+                  : `/tabs/${encodeURIComponent(String(tabId))}/${op}`
+      if (closing) throw new Error('MCP shutting down')
+      const call = request(
+        path,
+        op === 'list' || op === 'status' ? undefined : { ...body, agentId },
+        op === 'open' || op === 'claim' ? signal : AbortSignal.any([signal, lifetime.signal]),
+      )
+      pending.add(call)
+      try {
+        return { content: [{ type: 'text', text: await call }] }
+      } catch (error) {
+        return { isError: true, content: [{ type: 'text', text: String(error) }] }
+      } finally {
+        pending.delete(call)
+      }
+    })
+  }
+  async function shutdown() {
+    if (closing) return
+    closing = true
+    lifetime.abort()
+    await Promise.allSettled(pending)
+    try {
+      await request(`/agents/${agentId}/release-all`, {}, AbortSignal.timeout(3000))
+    } catch (error) {
+      console.error('Lease release failed:', String(error))
+    }
+    await server.close()
+    process.stdin.pause()
+  }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
+  process.stdin.once('end', shutdown)
+  server.server.onclose = shutdown
+  await server.connect(new StdioServerTransport())
+}
+
+if (isMain(import.meta)) await startMcp()

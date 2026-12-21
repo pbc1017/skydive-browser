@@ -1,0 +1,79 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import type { CDPSession, Page } from 'playwright-core'
+import { safeUrl } from '../shared/sanitize.ts'
+import type { TabPage } from './cdp.ts'
+
+export class UncommittedNavigation extends Error {
+  readonly code = 'UNCOMMITTED_NAVIGATION'
+  constructor(url: string, failures: string) {
+    super(`UNCOMMITTED_NAVIGATION: ${safeUrl(url)}; recent failures: ${failures || 'none'}`)
+  }
+}
+
+async function isUncommittedNavigation(page: Page, cdp: CDPSession) {
+  if (page.isClosed()) throw new Error('Page closed')
+  const {
+    frameTree: { frame },
+  } = await cdp.send('Page.getFrameTree')
+  if (frame.unreachableUrl) return false
+  const blank = (url: string | undefined) => url === '' || url === 'about:blank'
+  if (blank(frame.url)) return true
+  const { root } = await cdp.send('DOM.getDocument', { depth: 0 })
+  return blank(root.documentURL)
+}
+
+// A popup may be a form target. Only replay an observed, direct main-frame GET.
+async function popupGet(page: Page) {
+  const requests = await page.requests()
+  const navigations = requests.filter(r => r.isNavigationRequest() && r.frame() === page.mainFrame())
+  const [request] = navigations
+  if (navigations.length === 1 && request?.method() === 'GET' && !request.redirectedFrom()) return request.url()
+}
+
+// CDP sends have no timeout of their own. Never retry on inconclusive evidence.
+async function bounded<T>(work: Promise<T>) {
+  const timeout = Promise.withResolvers<never>()
+  const timer = setTimeout(() => timeout.reject(new Error('Navigation probe timed out')), 2000)
+  try {
+    return await Promise.race([work, timeout.promise])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function ensureCommittedNavigation(
+  { page, session }: TabPage,
+  url: string | undefined,
+  waitUntil: 'commit' | 'domcontentloaded' | 'load',
+  beforeRetry: () => void,
+  failures?: () => string,
+  signal?: AbortSignal,
+): Promise<true | undefined> {
+  let failed = false
+  if (url) {
+    try {
+      await page.goto(url, { waitUntil, timeout: 15000, ...(signal && { signal }) })
+    } catch {
+      signal?.throwIfAborted()
+      failed = true
+    }
+  }
+  const probe = () => bounded(isUncommittedNavigation(page, session))
+  if ((url && !/^https?:\/\//i.test(url)) || !(await probe())) {
+    if (failed) throw new Error('Initial navigation failed')
+    return
+  }
+  await delay(400)
+  if (!(await probe())) return
+  const expected = url ?? (await bounded(popupGet(page)).catch(() => undefined))
+  if (!expected || !/^https?:\/\//i.test(expected)) return
+  signal?.throwIfAborted()
+  beforeRetry()
+  try {
+    await page.goto(expected, { waitUntil: 'domcontentloaded', timeout: 8000, ...(signal && { signal }) })
+    if (!(await probe())) return true
+  } catch {
+    /* Playwright exceptions can contain the complete URL. */
+  }
+  throw new UncommittedNavigation(expected, failures?.() ?? '')
+}

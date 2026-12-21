@@ -1,0 +1,73 @@
+{
+  "name": "skydive-browser",
+  "version": "0.1.0",
+  "description": "Automate Chromium over CDP with per-agent tab leases, accessibility snapshots, and streaming actions via CLI or MCP.",
+  "license": "MIT",
+  "author": "pbc1017",
+  "homepage": "https://github.com/pbc1017/skydive-browser",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pbc1017/skydive-browser.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pbc1017/skydive-browser/issues"
+  },
+  "keywords": [
+    "browser-automation",
+    "cdp",
+    "mcp",
+    "playwright",
+    "ai-agents",
+    "streaming",
+    "accessibility"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "skydive-browser": "./dist/cli.js",
+    "skydive-browser-mcp": "./dist/mcp.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "scripts",
+    "plugin.json",
+    "mcp_config.json",
+    ".claude-plugin",
+    ".mcp.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "typecheck": "tsc --noEmit",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true, maxRetries: 3 })\" && tsc -p tsconfig.build.json && node -e \"if (process.platform !== 'win32') for (const file of ['dist/cli.js', 'dist/mcp.js']) require('node:fs').chmodSync(file, 0o755)\"",
+    "prepare": "npm run build",
+    "check": "npm run lint && npm run typecheck && npm run build && npm run test:fast",
+    "test": "npm run test:fast && npm run test:browser",
+    "test:fast": "node --import ./test/isolate.ts --test \"test/unit/*.test.ts\" test/dsl-coverage.test.ts test/resilience.test.ts test/cdp.test.ts test/providers.test.ts",
+    "test:browser": "node --import ./test/isolate.ts --test test/actionability.test.ts",
+    "integration": "node --test test/integration-cdp.test.ts",
+    "cli": "node src/cli.ts",
+    "bench:models": "node bench/compare-models.ts",
+    "bench:realtime": "node bench/compare-realtime.ts",
+    "daemon": "node src/daemon.ts",
+    "mcp": "node src/mcp.ts",
+    "bench": "node src/bench.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "playwright-core": "^1.66.1",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
+  }
+}

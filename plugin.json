@@ -1,0 +1,17 @@
+{
+  "name": "skydive-browser",
+  "displayName": "Skydive Browser",
+  "version": "0.1.0",
+  "description": "Automate Chrome and Chromium in background tabs with accessibility diffs, visual inspection and streamed actions.",
+  "author": {
+    "name": "pbc1017",
+    "url": "https://github.com/pbc1017"
+  },
+  "homepage": "https://github.com/pbc1017/skydive-browser",
+  "repository": "https://github.com/pbc1017/skydive-browser",
+  "suggestedPrompts": [
+    "Open example.org in a background tab and list its links.",
+    "Compare the headings on these two pages in parallel.",
+    "Inspect this canvas chart and summarize the visible trend."
+  ]
+}

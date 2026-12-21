@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { LineParser, ModelLines, parseLine, StreamGuard } from '../../src/engine/dsl-parser.ts'
+import { defined } from '../defined.ts'
+
+test('LineParser: incomplete fragments, escaped strings, CRLF, aliases, terminal done and real target IDs', () => {
+  const parser = new LineParser()
+  assert.deepEqual([...parser.push('t1@v3 type e12 "hello\\')], [])
+  assert.deepEqual(
+    [...parser.push('"\\nworld"\r\nt2 press e3 Enter\nA09F press Esc')],
+    [
+      { tab: 't1', epoch: 3, action: 'type', ref: 'e12', text: 'hello"\nworld' },
+      { tab: 't2', epoch: undefined, action: 'press', ref: 'e3', key: 'Enter', shared: false },
+    ],
+  )
+  assert.deepEqual(
+    [...parser.push('ape\n')],
+    [{ tab: 'A09F', epoch: undefined, action: 'press', ref: undefined, key: 'Escape', shared: false }],
+  )
+  assert.deepEqual([...parser.push('done all set\nt1 click e1\n')], [{ action: 'done', summary: 'all set' }])
+  const commands = [
+    'goto https://example.com',
+    'wait main > button',
+    'snapshot -q X',
+    'check_layout',
+    'eval 1 + 2',
+    'click e1',
+  ]
+  for (const command of commands) assert.equal(parseLine(`t1 ${command}`).action, command.split(' ')[0])
+  for (const line of [
+    't1 click',
+    't1@v0 snapshot',
+    't1 type e2 abc',
+    't1 goto javascript:alert(1)',
+    't1 press e2 Enter more',
+  ]) {
+    assert.throws(() => parseLine(line), SyntaxError)
+  }
+})
+
+test('StreamGuard: duplicate/replayed IDs ignored, gaps fail closed, identical text with fresh IDs allowed', () => {
+  const guard = new StreamGuard()
+  const accept = (seq: number) => guard.accept({ seq, text: 'a' })
+  assert.deepEqual([0, 0, 1, 0, 1, 2].map(accept), [true, false, true, false, false, true])
+  assert.throws(() => accept(4))
+  assert.equal(guard.hasGap, true)
+  assert.throws(() => accept(-1))
+})
+
+test('StreamGuard: event replay, sequence collision, and pending tail disposal', () => {
+  const guard = new StreamGuard()
+  const event = { seq: 0, eventId: 'chunk', text: 't1 click e1\n' }
+  assert.ok(guard.accept(event))
+  assert.equal(guard.accept(event), false)
+  assert.equal(guard.accept({ ...event, seq: 1 }), false)
+  assert.ok(guard.accept({ ...event, seq: 2, eventId: 'next' }))
+  assert.throws(() => guard.accept({ ...event, text: 't1 click e2\n' }), /conflicting/)
+  assert.equal(guard.hasGap, true)
+  const parser = new LineParser()
+  assert.deepEqual([...parser.push('t1 click e1')], [])
+  parser.discardPending()
+  assert.deepEqual([...parser.finish()], [])
+})
+
+test('model completion accepts case, colon and multiline variants across chunk boundaries', () => {
+  for (const [input, summary] of [
+    ['Done: checked', 'checked'],
+    ['done:checked', 'checked'],
+    ['DONE checked', 'checked'],
+    ['  DoNe  :  checked', 'checked'],
+    ['done\nline1\nline2', 'line1\nline2'],
+  ] as const) {
+    const parser = new ModelLines()
+    const commands = [...input].flatMap(char => [...(parser.push(char) ?? [])])
+    assert.deepEqual([...commands, ...parser.finish()], [{ action: 'done', summary }])
+  }
+  const parser = new ModelLines()
+  assert.deepEqual(
+    [...defined(parser.push('t1 eval const n = 1;\nDone: checked\n'))],
+    [parseLine('t1 eval const n = 1;')],
+  )
+  assert.deepEqual([...parser.finish()], [{ action: 'done', summary: 'checked' }])
+  assert.throws(() => [...defined(new ModelLines().push('doneLater\n'))], SyntaxError)
+  assert.throws(() => parseLine('Done: checked'), SyntaxError)
+})
