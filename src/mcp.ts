@@ -11,7 +11,7 @@ import { request } from './client.ts'
 import { configuredProvider, providers } from './config/env.ts'
 import { consoleOptions, networkOptions } from './observation/diagnostics.ts'
 import { isMain } from './shared/entrypoint.ts'
-import { profilePattern } from './types.ts'
+import { navigationWaits, profilePattern } from './types.ts'
 
 export async function ensureDaemon() {
   const signal = AbortSignal.timeout(5000)
@@ -56,6 +56,7 @@ export async function startMcp() {
   const agentId = `mcp-${randomUUID()}`
   const server = new McpServer({ name: 'skydive-browser', version: '0.1.0' })
   const profile = z.string().regex(profilePattern).optional()
+  const waitUntil = z.enum(navigationWaits).default('commit')
   const tabId = z.string().regex(/^[\w-]+$/)
   const ttlMs = z.int().positive().optional()
   const target = { tabId }
@@ -73,9 +74,11 @@ export async function startMcp() {
     approvalTokens: z.array(z.string()).optional().describe('Legacy field; ignored.'),
   }
   const tools = [
+    ['browser_profiles', 'List available browser profiles.', {}, 'profiles'],
     ['tab_list', 'List browser tabs without attaching.', { profile }, 'list'],
-    ['tab_open', 'Open and lease a background tab.', { profile, url: z.string(), ttlMs }, 'open'],
+    ['tab_open', 'Open and lease a background tab.', { profile, url: z.string(), ttlMs, waitUntil }, 'open'],
     ['tab_claim', 'Claim a tab or renew its lease.', { tabId, ttlMs }, 'claim'],
+    ['tab_focus', 'Bring an owned tab to the front for user interaction.', target, 'focus'],
     ['tab_release', 'Release a lease; leave the tab open.', target, 'release'],
     ['tab_close', 'Close an owned tab.', target, 'close'],
     [
@@ -148,7 +151,7 @@ export async function startMcp() {
           ? `/tabs${body.profile ? `?profile=${body.profile}` : ''}`
           : op === 'open'
             ? '/tabs/open'
-            : op === 'dsl' || op === 'stream'
+            : op === 'profiles' || op === 'dsl' || op === 'stream'
               ? `/${op}`
               : op === 'status'
                 ? `/stream/${runId}?agentId=${agentId}`
@@ -158,7 +161,7 @@ export async function startMcp() {
       if (closing) throw new Error('MCP shutting down')
       const call = request(
         path,
-        op === 'list' || op === 'status' ? undefined : { ...body, agentId },
+        op === 'list' || op === 'profiles' || op === 'status' ? undefined : { ...body, agentId },
         op === 'open' || op === 'claim' ? signal : AbortSignal.any([signal, lifetime.signal]),
       )
       pending.add(call)

@@ -1,10 +1,55 @@
 import assert from 'node:assert/strict'
+import type { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import { ScriptedLiveSession } from '../../src/engine/live-session.ts'
 import { StreamOperator } from '../../src/engine/stream-operator.ts'
 import { defined } from '../defined.ts'
 import { dynamicFixture } from './daemon-fixture.ts'
 import { engineTabs, options } from './tab-fixture.ts'
+
+test('wait_url follows main-frame redirects without a replan or URL disclosure', async t => {
+  const { post, parent, live } = await dynamicFixture(t, ['t1@v1 wait_url */complete* 200', 'done verified'])
+  await post('/tabs/parent/claim')
+  const { page } = parent
+  const frame = page.mainFrame()
+  Object.assign(page, {
+    url: () => frame.url(),
+    async waitForURL(match: (url: URL) => boolean, opts: { waitUntil: string; timeout: number }) {
+      assert.equal(opts.waitUntil, 'commit')
+      assert.equal(opts.timeout, 200)
+      for (const path of ['redirect', 'complete?private#secret']) {
+        Object.assign(frame, { url: () => `https://example.org/${path}` })
+        ;(page as unknown as EventEmitter).emit('framenavigated', frame)
+        assert.equal(match(new URL(frame.url())), path.startsWith('complete'))
+      }
+    },
+  })
+  const run = await post('/stream', { task: 'wait for redirect' })
+  assert.equal(run.status, 'done')
+  assert.equal(run.metrics.replanAborts, 0)
+  assert.deepEqual(run.results, [{ tabId: 'parent', action: 'wait_url', epoch: 3, effect: 'changed' }])
+  assert.match(defined(live.observations[1]).text, /wait_url -> matched/)
+  assert.doesNotMatch(JSON.stringify(live.observations), /private|secret/)
+})
+
+test('wait_url: abort cancels the pending native wait and releases the epoch listener', async () => {
+  const tabs = engineTabs('A')
+  const { tab, watcher } = defined(tabs.get('A'))
+  const started = Promise.withResolvers<AbortSignal>()
+  Object.assign(tab.page, {
+    async waitForURL(_: unknown, { signal }: { signal: AbortSignal }) {
+      started.resolve(signal)
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    },
+  })
+  const operator = new StreamOperator(tabs, new ScriptedLiveSession([['t1 wait_url complete']]))
+  const run = operator.run('wait', options)
+  const signal = await started.promise
+  operator.abort()
+  await assert.rejects(run, { name: 'AbortError' })
+  assert.equal(signal.aborted, true)
+  assert.equal(watcher.listenerCount('epoch'), 0)
+})
 
 test('loop guard: same URL stays at v1, warns after two then blocks the third action', async t => {
   const turns = Array(3).fill('t1@v1 goto https://example.org')

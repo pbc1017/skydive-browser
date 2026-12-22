@@ -55,6 +55,7 @@ function actionFeedback(result: Result, tab: string, includeEffects: boolean) {
   const label = `${tab} ${action}${ref ? ` ${ref}` : ''}`
   if (code) return `${label} -> ${code}`
   if (action === 'dialog') return `${label} -> armed`
+  if (action === 'wait_url') return `${label} -> matched`
   // The download event already reports the file, even if it arrived on click.
   if (action === 'wait_download') return ''
   if (value === undefined && action !== 'eval') return includeEffects ? `${label} -> ${effect}` : ''
@@ -319,7 +320,7 @@ export class StreamOperator {
           : (id, cmd, effect, irreversible) => {
               if (
                 isPeek(cmd.action) ||
-                ['snapshot', 'check_layout', 'wait', 'wait_download', 'dialog'].includes(cmd.action)
+                ['snapshot', 'check_layout', 'wait', 'wait_url', 'wait_download', 'dialog'].includes(cmd.action)
               )
                 return
               completed.set(commandKey(id, cmd), null)

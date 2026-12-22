@@ -87,6 +87,21 @@ test('tab_open: a blank documentURL is sufficient unless Chrome reports an unrea
   }
 })
 
+test('tab_open preserves the selected waitUntil through recovery', async t => {
+  for (const waitUntil of ['domcontentloaded', 'load']) {
+    let calls: unknown[] = []
+    const { post, request } = await dynamicFixture(t, [], tab => {
+      calls = navigationMock(tab, 'recover')
+    })
+    assert.equal((await request('/tabs/open', { url: navigationUrl, waitUntil: 'networkidle' })).status, 400)
+    assert.equal((await post('/tabs/open', { url: navigationUrl, waitUntil })).recovered, true)
+    assert.deepEqual(calls, [
+      [navigationUrl, { waitUntil, timeout: 15000 }],
+      [navigationUrl, { waitUntil, timeout: 8000 }],
+    ])
+  }
+})
+
 test('tab_open, dynamic open and goto recover a blank main frame exactly once', async t => {
   for (const op of ['tab_open', 'open', 'goto']) {
     let calls: unknown[] = []
@@ -107,7 +122,7 @@ test('tab_open, dynamic open and goto recover a blank main frame exactly once', 
     assert.deepEqual(calls[1], [
       navigationUrl,
       {
-        waitUntil: 'domcontentloaded',
+        waitUntil: op === 'tab_open' ? 'commit' : op === 'goto' ? 'load' : 'domcontentloaded',
         timeout: 8000,
         ...(op === 'goto' && { signal: defined(parent.events).navigationSignal }),
       },

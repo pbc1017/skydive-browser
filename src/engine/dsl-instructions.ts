@@ -8,6 +8,7 @@ click_xy x y [left|right|double|triple] | hover_xy x y | scroll_xy x y dir [px] 
 goto URL | back|forward|reload | snapshot query | wait CSS|ms | check_layout | eval JS | peek [CSS or ref].
 dialog accept ["text"]|dismiss arms the next native dialog on this tab; put it before the trigger. Unarmed dialogs are dismissed.
 After a download trigger, use wait_download [ms] (500–30000, default 10000) in the same batch.
+For redirects, use wait_url PATTERN [ms] (50–30000, default 10000): substring, full URL glob (* or ?), or /regex/flags. JSON-quote patterns with spaces. Check the new page after a match; URL_TIMEOUT stops that tab's batch.
 open [profile] URL opens the next alias. t1 close closes only a tab you opened.
 Each turn already supplies updated AX (full snapshot or diff: + added, ~ changed, - removed).
 Never emit bare snapshot. Use snapshot query only to filter hidden nodes when AX shows "... +N hidden".

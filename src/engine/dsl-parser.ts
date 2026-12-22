@@ -79,6 +79,7 @@ export type TabCommand = { tab: string; epoch?: number; shared?: boolean } & (
   | { action: 'goto'; url: string }
   | { action: 'dialog'; accept: boolean; promptText?: string }
   | { action: 'wait_download'; ms: number }
+  | { action: 'wait_url'; pattern: string; ms: number }
   | { action: 'wait'; selector: string }
   | { action: 'wait'; ms: number }
   | { action: 'snapshot'; query?: string }
@@ -97,6 +98,27 @@ function httpUrl(value: string) {
 function scrollArgs(arg: string) {
   const parts = /^(up|down|left|right)(?:\s+(\d+))?$/.exec(arg)
   if (parts) return { direction: parts[1] as Direction, px: Math.max(50, Math.min(5000, Number(parts[2] ?? 500))) }
+}
+
+export function urlMatcher(pattern: string): (url: URL) => boolean {
+  const literal = /^\/(.*)\/([a-z]*)$/i.exec(pattern)
+  if (literal) {
+    if (!literal[1]) throw new SyntaxError('Empty URL regex')
+    const regex = new RegExp(literal[1], literal[2])
+    return url => {
+      regex.lastIndex = 0
+      return regex.test(url.href)
+    }
+  }
+  if (/[*?]/.test(pattern)) {
+    const source = pattern
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replaceAll('*', '.*')
+      .replaceAll('?', '.')
+    const glob = new RegExp(`^${source}$`)
+    return url => glob.test(url.href)
+  }
+  return url => url.href.includes(pattern)
 }
 
 export function parseLine(line: string): Instruction {
@@ -196,6 +218,15 @@ export function parseLine(line: string): Instruction {
       const prompt = /^accept\s+(".*")$/.exec(arg)
       if (prompt?.[1]) return { ...base, action, accept: true, promptText: JSON.parse(prompt[1]) }
       break
+    }
+    case 'wait_url': {
+      const parts = /^("(?:[^"\\]|\\.)*"|[^\s"]+)(?:\s+(\d+))?$/.exec(arg)
+      if (!parts?.[1]) break
+      const pattern: string = parts[1].startsWith('"') ? JSON.parse(parts[1]) : parts[1]
+      const ms = Number(parts[2] ?? 10000)
+      if (!pattern.trim() || ms < 50 || ms > 30000) break
+      urlMatcher(pattern) // Validate regex syntax before dispatching the batch.
+      return { ...base, action, pattern, ms }
     }
     case 'wait_download': {
       const ms = arg ? Number(arg) : 10000

@@ -1,5 +1,14 @@
 export const profilePattern = /^[a-zA-Z0-9_-]{1,64}$/
 export type ProfileMap = Record<string, string>
+export interface BrowserProfile {
+  name: string
+  profileId?: string
+  label?: string
+  cdpContextId?: string
+  connected?: boolean
+}
+
+export const navigationWaits = ['commit', 'domcontentloaded', 'load'] as const
 
 export interface TabLease {
   tabId: string

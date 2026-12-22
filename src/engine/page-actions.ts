@@ -8,7 +8,7 @@ import type { TabPage } from '../broker/cdp.ts'
 import type { TabEvents } from '../broker/tab-events.ts'
 import { safeText } from '../shared/sanitize.ts'
 import type { ActionEffect, SignedRef } from '../types.ts'
-import type { ClickMode, TabCommand } from './dsl-parser.ts'
+import { type ClickMode, type TabCommand, urlMatcher } from './dsl-parser.ts'
 import type { Point, Rect } from './visual-peek.ts'
 
 export function measureLayout() {
@@ -341,6 +341,15 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
       break
     case 'wait_download':
       value = await events.wait(cmd.ms, timeout.signal)
+      break
+    case 'wait_url':
+      try {
+        await page.waitForURL(urlMatcher(cmd.pattern), { timeout: cmd.ms, waitUntil: 'commit', signal: timeout.signal })
+      } catch (error) {
+        if (timeout.signal.aborted) code = 'DROPPED'
+        else if (error instanceof Error && error.name === 'TimeoutError') code = 'URL_TIMEOUT'
+        else throw error
+      }
       break
     case 'click':
       await pin(0).click(timeout)

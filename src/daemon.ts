@@ -26,11 +26,16 @@ import { scopeIds, takeSnapshot } from './observation/ax-snapshot.ts'
 import { collectDiagnostics, consoleOptions, networkOptions } from './observation/diagnostics.ts'
 import { RefRegistry } from './observation/ref-registry.ts'
 import { isMain } from './shared/entrypoint.ts'
-import { profilePattern } from './types.ts'
+import { safeText } from './shared/sanitize.ts'
+import { type BrowserProfile, navigationWaits, profilePattern } from './types.ts'
 
 const id = z.string().trim().min(1).max(256)
 const profile = z.string().regex(profilePattern).optional()
 const agent = z.object({ agentId: id })
+const sessionRoute = /^\/tabs\/([^/]+)\/(eval|cookies|focus)$/
+const evaluate = agent.extend({ expression: z.string().refine(text => !!text.trim()) })
+const cookies = agent.extend({ urls: z.array(z.url()).optional() })
+const sessionTimeout = 30_000
 const readConsole = agent.extend(consoleOptions)
 const readNetwork = agent.extend(networkOptions)
 const claim = agent.extend({
@@ -43,6 +48,7 @@ const claim = agent.extend({
 })
 const open = claim.extend({
   profile,
+  waitUntil: z.enum(navigationWaits).default('commit'),
   url: z
     .url({ protocol: /^https?$/ })
     .or(z.literal('about:blank'))
@@ -89,6 +95,54 @@ class ActionDisconnected extends Error {
   constructor() {
     super('CDP disconnected during execution. Verify the tab before retrying.')
   }
+}
+
+function sessionInput(op: string, body: unknown) {
+  if (op === 'eval') return { op, ...evaluate.parse(body) } as const
+  if (op === 'cookies') return { op, ...cookies.parse(body) } as const
+  return { op: 'focus', ...agent.parse(body) } as const
+}
+
+async function dispatchSessionAction(session: TabPage['session'], input: ReturnType<typeof sessionInput>) {
+  if (input.op === 'focus') {
+    await session.send('Page.bringToFront')
+    return { ok: true }
+  }
+  if (input.op === 'cookies') {
+    const { urls } = input
+    const { cookies } = await session.send('Network.getCookies', urls ? { urls } : {})
+    return {
+      ok: true,
+      cookies: cookies.map(({ name, value, domain, path, expires, httpOnly, secure, sameSite }) => ({
+        name,
+        value,
+        domain,
+        path,
+        expires,
+        httpOnly,
+        secure,
+        sameSite,
+      })),
+    }
+  }
+  const { result, exceptionDetails } = await session.send('Runtime.evaluate', {
+    expression: input.expression,
+    awaitPromise: true,
+    returnByValue: true,
+    timeout: sessionTimeout,
+  })
+  // Exception descriptions and protocol errors can quote the expression or its result.
+  if (exceptionDetails || result.subtype === 'error') throw new HttpError(422, 'Evaluation failed')
+  if (result.type === 'undefined') return { ok: true, value: null }
+  // Chromium can send a function as type "function" with an empty object value.
+  if (
+    result.unserializableValue !== undefined ||
+    result.value === undefined ||
+    ['function', 'symbol', 'bigint'].includes(result.type)
+  ) {
+    throw new HttpError(422, 'Evaluation result is not JSON')
+  }
+  return { ok: true, value: result.value }
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
@@ -383,7 +437,14 @@ export function createDaemon(
           },
         }
       }
-      if (path === '/profiles') return adapter.profiles()
+      if (path === '/profiles') {
+        const profiles: BrowserProfile[] = Object.entries(await adapter.profiles()).map(([name, cdpContextId]) => ({
+          name,
+          cdpContextId,
+          connected: true,
+        }))
+        return { profiles }
+      }
       if (path === '/tabs') return adapter.listTabs(profile.parse(url.searchParams.get('profile') ?? undefined))
     }
     if (req.method !== 'POST') throw new HttpError(404, 'Unknown route')
@@ -564,7 +625,7 @@ export function createDaemon(
           const recovered = await ensureCommittedNavigation(
             tab,
             input.url,
-            'commit',
+            input.waitUntil,
             () => {
               signal.throwIfAborted()
               requireOwner(tabId, input.agentId)
@@ -588,6 +649,31 @@ export function createDaemon(
       const owner = id.parse(decodeURIComponent(all[1]))
       for (const run of streams.values()) if (run.agentId === owner && run.work) run.controller.abort()
       return { released: locks.releaseAllForAgent(owner) }
+    }
+    const action = sessionRoute.exec(path)
+    if (action?.[1] && action[2]) {
+      const tabId = id.parse(decodeURIComponent(action[1]))
+      const input = sessionInput(action[2], body)
+      requireOwner(tabId, input.agentId)
+      if (busy.has(tabId) || runs.has(tabId)) throw new HttpError(409, 'Tab operation in progress')
+      return schedule([tabId], async () => {
+        // CDP's execution timeout alone cannot bound a pending promise or a stalled transport.
+        const timeout = Promise.withResolvers<never>()
+        const timer = setTimeout(() => timeout.reject(new HttpError(504, 'Tab operation timed out')), sessionTimeout)
+        try {
+          // Only target lookup may reconnect. A dispatched expression must never run twice.
+          const tab = await Promise.race([adapter.getPageByTargetId(tabId), timeout.promise])
+          if (tab.tabId !== tabId) throw new HttpError(409, 'Tab identity changed')
+          signal.throwIfAborted()
+          shutdown.signal.throwIfAborted()
+          requireOwner(tabId, input.agentId)
+          const result = await Promise.race([dispatchSessionAction(tab.session, input), timeout.promise])
+          requireOwner(tabId, input.agentId)
+          return result
+        } finally {
+          clearTimeout(timer)
+        }
+      })
     }
     const match = /^\/tabs\/([^/]+)\/(claim|release|close|snapshot|check-layout|check-ref|console|network)$/.exec(path)
     if (!match?.[1]) throw new HttpError(404, 'Unknown route')
@@ -715,16 +801,14 @@ export function createDaemon(
             : error instanceof z.ZodError || error instanceof URIError || error instanceof SyntaxError
               ? 400
               : 502
-      res.writeHead(status).end(
-        JSON.stringify({
-          error:
-            error instanceof HttpError || error instanceof LeaseRequiredError
-              ? error.message
-              : status === 400
-                ? 'Invalid request'
-                : 'Broker operation failed',
-        }),
-      )
+      const message =
+        error instanceof HttpError || error instanceof LeaseRequiredError
+          ? error.message
+          : status === 400
+            ? 'Invalid request'
+            : 'Broker operation failed'
+      const action = sessionRoute.test(URL.parse(req.url ?? '/', 'http://127.0.0.1')?.pathname ?? '')
+      res.writeHead(status).end(JSON.stringify(action ? { ok: false, error: safeText(message) } : { error: message }))
     }
   })
   return {

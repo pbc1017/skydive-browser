@@ -70,7 +70,7 @@ export async function ensureCommittedNavigation(
   signal?.throwIfAborted()
   beforeRetry()
   try {
-    await page.goto(expected, { waitUntil: 'domcontentloaded', timeout: 8000, ...(signal && { signal }) })
+    await page.goto(expected, { waitUntil, timeout: 8000, ...(signal && { signal }) })
     if (!(await probe())) return true
   } catch {
     /* Playwright exceptions can contain the complete URL. */

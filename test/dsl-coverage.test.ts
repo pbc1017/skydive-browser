@@ -705,6 +705,36 @@ test('click, click_xy and eval dismiss and report dialogs once; close removes li
   }
 })
 
+test('wait_url: compact timeout drops dependents and cancellation interrupts the native wait', async () => {
+  const { router, page } = await fixture()
+  Object.assign(page, {
+    async waitForURL() {
+      throw Object.assign(new Error('https://example.org/?private'), { name: 'TimeoutError' })
+    },
+  })
+  const queue = router()
+  queue.enqueue(command('wait_url private 200'))
+  queue.enqueue(command('check_layout'))
+  const result = compactResults(await queue.drain(), ['A'])
+  assert.deepEqual(
+    result.map(r => r.code),
+    ['URL_TIMEOUT', 'DROPPED'],
+  )
+  assert.doesNotMatch(JSON.stringify(result), /example|private/)
+  const started = Promise.withResolvers<void>()
+  Object.assign(page, {
+    async waitForURL(_: unknown, { signal }: { signal: AbortSignal }) {
+      started.resolve()
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    },
+  })
+  const next = router()
+  const pending = next.enqueue(command('wait_url complete'))
+  await started.promise
+  next.dropAll()
+  assert.equal((await pending).code, 'DROPPED')
+})
+
 test('download wait selects the latest active file, ignores unrelated progress and supports cancellation', async () => {
   const { router, state, run } = await fixture()
   const events = defined(state.tab.events)

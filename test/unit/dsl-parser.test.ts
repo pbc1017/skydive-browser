@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LineParser, ModelLines, parseLine, StreamGuard } from '../../src/engine/dsl-parser.ts'
+import { LineParser, ModelLines, parseLine, StreamGuard, urlMatcher } from '../../src/engine/dsl-parser.ts'
 import { defined } from '../defined.ts'
 
 test('LineParser: incomplete fragments, escaped strings, CRLF, aliases, terminal done and real target IDs', () => {
@@ -36,6 +36,44 @@ test('LineParser: incomplete fragments, escaped strings, CRLF, aliases, terminal
   ]) {
     assert.throws(() => parseLine(line), SyntaxError)
   }
+})
+
+test('wait_url: quoted patterns, anchored globs, repeatable regex and substring matching', () => {
+  const base = { tab: 't1', action: 'wait_url', epoch: 2 }
+  assert.deepEqual(parseLine('t1@v2 wait_url /callback'), { ...base, pattern: '/callback', ms: 10000 })
+  assert.deepEqual(parseLine('t1@v2 wait_url "a \\"b\\"" 50'), { ...base, pattern: 'a "b"', ms: 50 })
+  const url = new URL('https://example.org/callback/v1+ok?key=1')
+  for (const pattern of ['/callback', 'https://*.org/callback/v?+ok*', '/CALLBACK\\/v\\d/ig']) {
+    assert.deepEqual(parseLine(`t1@v2 wait_url ${pattern} 30000`), { ...base, pattern, ms: 30000 })
+    const matches = urlMatcher(pattern)
+    assert.ok(matches(url))
+    assert.ok(matches(url))
+    assert.ok(!matches(new URL('https://example.org/other')))
+  }
+  assert.ok(!urlMatcher('example.org/*')(url))
+  assert.ok(!urlMatcher('https://example.org/*')(new URL('https://exampleXorg/test')))
+  assert.ok(!urlMatcher('*/v?+ok')(url))
+})
+
+test('wait_url rejects malformed arguments and regex literals before dispatch', () => {
+  for (const input of [
+    '',
+    ' ""',
+    ' "  "',
+    ' "open',
+    ' a b',
+    ' a 200 extra',
+    ' a 49',
+    ' a 30001',
+    ' a 50.5',
+    ' a -50',
+    ' //',
+    ' /[/i',
+    ' /ok/ii',
+    ' /ok/z',
+    ' "/(/"',
+  ])
+    assert.throws(() => parseLine(`t1 wait_url${input}`), SyntaxError, input)
 })
 
 test('StreamGuard: duplicate/replayed IDs ignored, gaps fail closed, identical text with fresh IDs allowed', () => {

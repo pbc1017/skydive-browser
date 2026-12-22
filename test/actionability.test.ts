@@ -49,6 +49,22 @@ async function fixture(t: TestContext, html: string, origin?: string) {
   return { page, run, ref, nodes, state }
 }
 
+test('Chromium: wait_url observes a committed navigation and hides URL details on timeout', async t => {
+  const origin = await serve(t, '<main>Ready</main>')
+  const { page, run } = await fixture(t, '<main>Start</main>', origin)
+  assert.equal((await run(`wait_url ${origin}`)).code, undefined)
+  const timeout = await run('wait_url never-matches 200')
+  assert.equal(timeout.code, 'URL_TIMEOUT')
+  assert.doesNotMatch(JSON.stringify(timeout), /never-matches|127\.0\.0\.1/)
+  const pending = run('wait_url */complete* 3000')
+  await page.goto(`${origin}/complete?private#secret`)
+  const result = await pending
+  assert.equal(result.code, undefined)
+  assert.equal(result.epoch, 2)
+  assert.equal(result.effect, 'changed')
+  assert.doesNotMatch(JSON.stringify(result), /private|secret/)
+})
+
 test('Chromium: immediate eval dialogs are reported with the triggering command', { timeout: 10000 }, async t => {
   const page = await browser.newPage()
   t.after(() => page.close())

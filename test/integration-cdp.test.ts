@@ -55,6 +55,36 @@ test('CDP — local background fixtures only', async t => {
     await t.test('one cold and three warm opens', async () => {
       t.diagnostic(JSON.stringify(await openTimes(env)))
     })
+    await t.test('HTTP: owned session evaluates once, filters fixture cookies and brings the tab forward', async () => {
+      const { tabId, agentId, page, close } = await env.open('session', '/rerender?manual')
+      const post = (op: string, input = {}) => env.post(`/tabs/${tabId}/${op}`, { agentId, ...input })
+      try {
+        const url = new URL(page.url())
+        await context.addCookies([{ url: url.origin, name: 'fixture', value: 'one=two', httpOnly: true }])
+        assert.deepEqual(await post('focus'), { ok: true })
+        assert.deepEqual(
+          await post('eval', {
+            expression: 'Promise.resolve({ count: window.count = (window.count || 0) + 1, path: location.pathname })',
+          }),
+          { ok: true, value: { count: 1, path: url.pathname } },
+        )
+        assert.deepEqual(await post('eval', { expression: 'void 0' }), { ok: true, value: null })
+        await assert.rejects(post('eval', { expression: 'throw new Error("fixture")' }), { status: 422 })
+        await assert.rejects(post('eval', { expression: 'NaN' }), { status: 422 })
+        await assert.rejects(post('eval', { expression: '() => 1' }), { status: 422 })
+        const result = await post('cookies')
+        assert.deepEqual(result, await post('cookies', { urls: [url.href] }))
+        assert.partialDeepStrictEqual(result, {
+          ok: true,
+          cookies: [
+            { name: 'fixture', value: 'one=two', domain: url.hostname, path: '/', httpOnly: true, secure: false },
+          ],
+        })
+        assert.deepEqual(await post('cookies', { urls: ['https://example.org/'] }), { ok: true, cookies: [] })
+      } finally {
+        await Promise.all([context.clearCookies({ name: 'fixture' }), close()])
+      }
+    })
     await t.test('stream: first action and redirect precede the verification turn', async t => {
       t.diagnostic(JSON.stringify(await pipeline(env)))
     })

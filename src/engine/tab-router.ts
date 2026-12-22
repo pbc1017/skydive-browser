@@ -339,7 +339,15 @@ export class TabRouter {
       if (!valid()) return fail('STALE_EPOCH')
       const target = pins[0]
       this.options.onStart?.()
-      if (verify || history || points.length || action === 'drag' || action === 'eval' || action === 'type_text') {
+      if (
+        verify ||
+        history ||
+        points.length ||
+        action === 'drag' ||
+        action === 'eval' ||
+        action === 'type_text' ||
+        action === 'wait_url'
+      ) {
         this.navigating.add(tabId)
       }
       dispatched = true
@@ -425,6 +433,10 @@ export class TabRouter {
           value = outcome.value
           effect = outcome.effect
           if (outcome.code) extra.code = outcome.code
+          if (cmd.action === 'wait_url' && outcome.code) {
+            signal?.throwIfAborted()
+            this.drop(tabId)
+          }
           if (cmd.action === 'wait_download' && !value) {
             signal?.throwIfAborted()
             extra.code = this.stopped.signal.aborted ? 'DROPPED' : 'DOWNLOAD_TIMEOUT'

@@ -191,6 +191,20 @@ Each MCP session gets its own agent ID. Give concurrent CLI users distinct `--ag
 3. Renew with `tab_claim` before expiry (default 60 seconds, configurable via `ttlMs`). On a `409` or `423` lease conflict, wait or use another tab.
 4. `tab_release` leaves the tab open. Use `tab_close` for temporary tabs you own. MCP shutdown releases leases. Leases coordinate cooperating agents; they provide no authentication or separate cookie stores.
 
+### Local HTTP clients
+
+`GET /profiles` (MCP `browser_profiles`) returns `{ "profiles": [{ "name": "default", "cdpContextId": "", "connected": true }] }` for a browser with a single default context. Select a profile by `name`. `POST /tabs/open` (MCP `tab_open`) takes `agentId`, `url`, optional `profile` and `waitUntil` (`commit` by default, `domcontentloaded` or `load`). MCP supplies its own `agentId`. The same wait condition applies on navigation recovery.
+
+Send JSON to the following routes with the lease's `agentId` and the exact `tabId` returned by open or claim. Failures return HTTP 4xx/5xx and `{ "ok": false, "error": "..." }`.
+
+| POST route                             | Additional fields     | Success                                                                                                                                 |
+| -------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `/tabs/:tabId/focus` (MCP `tab_focus`) | None                  | `{ ok: true }` brings the tab forward for user interaction.                                                                             |
+| `/tabs/:tabId/eval` (HTTP only)        | `expression`          | `{ ok: true, value }` awaits a promise and returns JSON directly, with `undefined` mapped to `null`. The DSL size limit does not apply. |
+| `/tabs/:tabId/cookies` (HTTP only)     | Optional `urls` array | `{ ok: true, cookies }` returns cookies for those URLs, defaulting to the page and its frames.                                          |
+
+These calls return raw data to the local caller. Keep responses out of logs and model prompts. A lease does not isolate cookies within a browser context. After an evaluation timeout (30 seconds) or disconnect, verify the outcome before retrying; page code may still have side effects.
+
 ## DSL Reference
 
 Use `run_dsl` for deterministic batches. Put one action per line in `dsl`; `open` assigns the next alias. Use `tab_snapshot` to find each element ref (`e2`) and navigation epoch (`v3`). The optional `@v3` guard rejects a command if the page has moved on.
@@ -207,6 +221,7 @@ Use `stream_task` when each observation determines what to do next. Supply `task
 | ----------------- | ------------------------------------------------------------------------------------------------------------------- |
 | Navigate          | `open https://example.org` · `t1 goto https://example.org` · `t1 back` · `t1 forward` · `t1 reload`                 |
 | Inspect           | `t1 snapshot` · `t1 snapshot Search` · `t1 check_layout` · `t1 wait button.ready` · `t1 wait 250`                   |
+| Redirects         | `t1 wait_url /callback` · `t1 wait_url "https://example.org/done*" 5000` · `t1 wait_url /complete$/i`               |
 | Interact          | `t1 click e1` · `t1 hover e2` · `t1 drag e2 e3` · `t1 scroll e4 down 500`                                           |
 | Fill              | `t1 type e2 "hello"` · `t1 press e2 Enter` · `t1 select e3 "Blue"` · `t1 upload e4 "/path/to/file"`                 |
 | Native dialogs    | `t1 dialog accept` · `t1 dialog accept "Ada"` · `t1 dialog dismiss`                                                 |
@@ -218,6 +233,8 @@ Use `stream_task` when each observation determines what to do next. Supply `task
 | Cleanup           | `t1 close` (only tabs created by this agent)                                                                        |
 
 **Native dialogs:** arm the next alert, confirm, prompt or beforeunload on that tab **before** the triggering action. Each choice applies once. Unarmed dialogs are dismissed and reported.
+
+**URL waits:** `wait_url <pattern> [timeoutMs]` checks the current URL and subsequent main-frame commits. Use `/regex/flags`, a full-URL glob (`*` matches any sequence, `?` one character), or a substring. For a path substring such as `auth/callback`, omit the leading slash to avoid regex delimiters. JSON-quote patterns containing spaces. The default is 10,000 ms (range 50–30,000). `URL_TIMEOUT` stops that tab's batch. After a redirect, inspect the new page in a fresh batch before using refs.
 
 **Downloads:** put `wait_download` **after** the click in the same batch. It consumes one download from that tab, even if already complete. Check the filename, final state, sanitized URL and path when available. The browser keeps its save settings. The default timeout is 10,000 ms (range 500–30,000); `DOWNLOAD_TIMEOUT` stops that tab's batch.
 

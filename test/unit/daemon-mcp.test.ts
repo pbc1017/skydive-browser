@@ -39,7 +39,12 @@ test('daemon REST: leased operations, observation, layout, check-ref, close, rel
     })
   assert.equal((await fetch(`${base}/health`)).status, 200)
   assert.equal((await fetch(`${base}/tabs`, { headers: { origin: 'https://example.org' } })).status, 403)
-  assert.deepEqual(await (await fetch(`${base}/profiles`)).json(), await adapter.profiles())
+  assert.deepEqual(await (await fetch(`${base}/profiles`)).json(), {
+    profiles: [
+      { name: 'alpha', cdpContextId: 'ctx-1', connected: true },
+      { name: 'beta', cdpContextId: 'ctx-2', connected: true },
+    ],
+  })
   assert.deepEqual(await (await fetch(`${base}/tabs`)).json(), await adapter.listTabs())
   assert.equal((await post('/tabs/tab/close')).status, 409)
   assert.equal((await post('/tabs/open', { profile: 'alpha', url: 'about:blank' })).status, 200)
@@ -80,6 +85,11 @@ test('daemon REST: leased operations, observation, layout, check-ref, close, rel
   })
   const run1 = post('/dsl', { dsl: 't1 wait first' })
   await first.promise
+  for (const op of ['eval', 'cookies', 'focus']) {
+    const res = await post(`/tabs/tab/${op}`, { expression: '1' })
+    assert.equal(res.status, 409)
+    assert.deepEqual(await res.json(), { ok: false, error: 'Tab operation in progress' })
+  }
   const run2 = post('/dsl', { dsl: 't1 wait second' })
   await delay(10)
   unblock.resolve()
@@ -92,6 +102,170 @@ test('daemon REST: leased operations, observation, layout, check-ref, close, rel
   assert.equal((await post('/tabs/tab/claim', {}, 'b')).status, 200)
   assert.equal((await post('/tabs/tab/close', {}, 'b')).status, 200)
   assert.deepEqual(closed, ['tab'])
+})
+
+test('HTTP session actions validate inputs and reject other agents before dispatch', async t => {
+  const { post, request, parent } = await dynamicFixture(t)
+  await post('/tabs/parent/claim')
+  const send = t.mock.fn(async () => ({}))
+  Object.assign(parent.session, { send })
+  for (const op of ['eval', 'cookies', 'focus']) {
+    const res = await request(`/tabs/parent/${op}`, { expression: '1', agentId: 'other' })
+    assert.equal(res.status, 409)
+    assert.deepEqual(await res.json(), { ok: false, error: 'Tab leased by another agent' })
+  }
+  for (const [op, input] of [
+    ['eval', { expression: ' ' }],
+    ['eval', { expression: 1 }],
+    ['cookies', { urls: ['invalid-private-url'] }],
+    ['cookies', { urls: [1] }],
+    ['focus', { agentId: '' }],
+  ] as const) {
+    const res = await request(`/tabs/parent/${op}`, input)
+    assert.equal(res.status, 400)
+    assert.deepEqual(await res.json(), { ok: false, error: 'Invalid request' })
+  }
+  assert.equal(send.mock.callCount(), 0)
+})
+
+test('HTTP eval returns unmodified JSON and never echoes exceptions or unsupported values', async t => {
+  const { post, request, parent } = await dynamicFixture(t)
+  await post('/tabs/parent/claim')
+  const expression = '  privateExpression()  '
+  const value = { nested: ['cookie=fixture?query#part', true, null, 'x'.repeat(20000)] }
+  let response: unknown = { result: { type: 'object', value } }
+  const calls: unknown[] = []
+  Object.assign(parent.session, {
+    async send(method: string, params: unknown) {
+      calls.push([method, params])
+      return response
+    },
+  })
+  const path = '/tabs/parent/eval'
+  assert.deepEqual(await post(path, { expression }), { ok: true, value })
+  assert.deepEqual(calls, [
+    ['Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, timeout: 30000 }],
+  ])
+  response = { result: { type: 'undefined' } }
+  assert.deepEqual(await post(path, { expression }), { ok: true, value: null })
+  for (response of [
+    { exceptionDetails: { text: expression }, result: { type: 'string', value: 'private' } },
+    { result: { type: 'object', subtype: 'error', description: expression } },
+    { result: { type: 'bigint', unserializableValue: '1n' } },
+    { result: { type: 'object', objectId: 'private' } },
+    { result: { type: 'function', value: {} } },
+  ]) {
+    const res = await request(path, { expression })
+    assert.equal(res.status, 422)
+    const body = await res.json()
+    assert.equal(body.ok, false)
+    assert.match(body.error, /^Evaluation /)
+    assert.doesNotMatch(JSON.stringify(body), /private|1n/)
+  }
+})
+
+test('HTTP eval bounds pending promises and releases the reservation after timeout', async t => {
+  const { post, request, parent } = await dynamicFixture(t)
+  await post('/tabs/parent/claim')
+  const started = Promise.withResolvers<void>()
+  Object.assign(parent.session, {
+    async send() {
+      started.resolve()
+      return new Promise(() => {})
+    },
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = request('/tabs/parent/eval', { expression: 'new Promise(() => {})' })
+  await started.promise
+  t.mock.timers.tick(30000)
+  const res = await pending
+  assert.equal(res.status, 504)
+  assert.deepEqual(await res.json(), { ok: false, error: 'Tab operation timed out' })
+  assert.deepEqual(await post('/tabs/parent/release'), { released: true })
+})
+
+test('HTTP eval rechecks the lease after lookup and never dispatches in a retryable read', async t => {
+  const locks = new LockManager()
+  const tab = fakeTab()
+  const send = t.mock.fn(async () => {
+    throw new Error('CDP disconnected: privateExpression')
+  })
+  Object.assign(tab.session, { send })
+  let release = true
+  const daemon = createDaemon(
+    {
+      profiles: async () => ({}),
+      listTabs: async () => [],
+      openTab: async () => tab,
+      closeTab: async () => {},
+      getPageByTargetId: async id => {
+        assert.equal(id, tab.tabId)
+        if (release) locks.forceRelease(id)
+        return tab
+      },
+      readTab: async (_, read) => read(tab).catch(() => read(tab)),
+    },
+    locks,
+  )
+  daemon.server.listen(0, '127.0.0.1')
+  await once(daemon.server, 'listening')
+  t.after(() => daemon.stop())
+  const address = daemon.server.address()
+  assert.ok(address && typeof address === 'object')
+  const run = () =>
+    fetch(`http://127.0.0.1:${address.port}/tabs/tab/eval`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentId: 'a', expression: 'privateExpression()' }),
+    })
+  locks.claim('tab', 'a', 60000)
+  assert.equal((await run()).status, 409)
+  assert.equal(send.mock.callCount(), 0)
+  release = false
+  locks.claim('tab', 'a', 60000)
+  const res = await run()
+  assert.equal(res.status, 502)
+  assert.deepEqual(await res.json(), { ok: false, error: 'Broker operation failed' })
+  assert.equal(send.mock.callCount(), 1)
+})
+
+test('HTTP cookies and focus use the leased session and return only contract fields', async t => {
+  const { post, request, parent } = await dynamicFixture(t)
+  await post('/tabs/parent/claim')
+  const urls = ['https://example.org/path?private#fragment']
+  const base = { name: 'fixture', value: 'a=b?#', domain: 'example.org', path: '/' }
+  const full = { ...base, expires: 0, httpOnly: true, secure: false, sameSite: 'Lax' }
+  const calls: unknown[] = []
+  Object.assign(parent.session, {
+    async send(method: string, params: unknown) {
+      calls.push([method, params])
+      return {
+        cookies: [
+          { ...base, size: 42 },
+          { ...full, session: false },
+        ],
+      }
+    },
+  })
+  for (const input of [{}, { urls }]) {
+    assert.deepEqual(await post('/tabs/parent/cookies', input), { ok: true, cookies: [base, full] })
+  }
+  assert.deepEqual(await post('/tabs/parent/focus'), { ok: true })
+  assert.deepEqual(calls, [
+    ['Network.getCookies', {}],
+    ['Network.getCookies', { urls }],
+    ['Page.bringToFront', undefined],
+  ])
+  Object.assign(parent.session, {
+    send: async () => {
+      throw new Error(`${base.name} ${base.value} ${urls}`)
+    },
+  })
+  const res = await request('/tabs/parent/cookies', { urls })
+  assert.equal(res.status, 502)
+  assert.deepEqual(await res.json(), { ok: false, error: 'Broker operation failed' })
+  assert.deepEqual(await post('/tabs/parent/console'), [])
+  assert.deepEqual(await post('/tabs/parent/network'), [])
 })
 
 test('REST: button names and legacy options have no effect on dispatch', async t => {
@@ -227,10 +401,34 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
       }),
     )
     const names = (await client.listTools()).tools.map(tool => tool.name)
-    assert.equal(names.length, 14)
+    assert.equal(names.length, 16)
+    assert.ok(!names.some(name => /cookie|eval/i.test(name)))
     for (const name of ['stream_task', 'stream_steer', 'stream_abort', 'stream_status']) assert.ok(names.includes(name))
-    const response = await client.callTool({ name: 'tab_open', arguments: { url: 'about:blank' } })
-    const { agentId } = JSON.parse(defined((response.content as { text: string }[])[0]).text)
+    const call = async (name: string, args: object) => {
+      const response = await client.callTool({ name, arguments: { ...args } })
+      assert.ok(!response.isError, JSON.stringify(response.content))
+      return JSON.parse(defined((response.content as { text: string }[])[0]).text)
+    }
+    assert.deepEqual(await call('browser_profiles', {}), {
+      profiles: [
+        { name: 'beta', cdpContextId: 'ctx-2', connected: true },
+        { name: 'alpha', cdpContextId: 'ctx-1', connected: true },
+      ],
+    })
+    const goto = t.mock.fn(async (_url: string, _options: unknown) => {})
+    Object.assign(tab.page, { goto })
+    const { agentId, tabId } = await call('tab_open', { url: 'https://example.org/', waitUntil: 'load' })
+    assert.deepEqual(goto.mock.calls[0]?.arguments[1], { waitUntil: 'load', timeout: 15000 })
+    const send = tab.session.send.bind(tab.session)
+    const methods: string[] = []
+    Object.assign(tab.session, {
+      async send(method: string) {
+        methods.push(method)
+        return method === 'Page.bringToFront' ? {} : send(method as 'Page.enable')
+      },
+    })
+    assert.deepEqual(await call('tab_focus', { tabId }), { ok: true })
+    assert.deepEqual(methods, ['Page.bringToFront'])
     assert.match(agentId, /^mcp-/)
     assert.equal(locks.listByAgent(agentId).length, 1)
     const batch = await client.callTool({ name: 'run_dsl', arguments: { dsl: 't1 snapshot' } })
@@ -238,11 +436,6 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
     assert.doesNotMatch(JSON.stringify(batch.content), /nodes/)
     const full = await client.callTool({ name: 'tab_snapshot', arguments: { tabId: 'tab', verbose: true } })
     assert.match(JSON.stringify(full.content), /nodes/)
-    const call = async (name: string, args: object) => {
-      const response = await client.callTool({ name, arguments: { ...args } })
-      assert.ok(!response.isError, JSON.stringify(response.content))
-      return JSON.parse(defined((response.content as { text: string }[])[0]).text)
-    }
     Object.assign(tab.page, { waitForLoadState: async () => {} })
     const dsl = 't1 eval 1 + 2'
     assert.equal((await call('run_dsl', { dsl })).status, 'done')
