@@ -51,6 +51,12 @@ dynamic imports. Pass callbacks or interfaces down when a lower layer needs a se
 - `npm run integration` — disposable local browser, CDP, HTTP and multi-agent scenarios.
 - `node .github/smoke.mjs` — verify source and built entrypoints after a build.
 
+## Releasing
+
+Bump the package, lockfile and plugin versions and update all `#vX.Y.Z` pins and README checkout examples.
+Run `node .github/check-release-version.mjs`, then merge to `main`.
+On `main`, run `git tag -a vX.Y.Z -m "Release vX.Y.Z"` and `git push origin vX.Y.Z`. `release.yml` publishes automatically.
+
 ## Adding a DSL action
 
 1. Extend the command union and `parseLine` in `engine/dsl-parser.ts`. Reject malformed

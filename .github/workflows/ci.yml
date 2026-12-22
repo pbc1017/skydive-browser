@@ -28,6 +28,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - run: node .github/check-release-version.mjs
       - run: npm ci
       - run: npm run check
       - if: runner.os == 'Linux'

@@ -1,7 +1,7 @@
 {
   "name": "skydive-browser",
   "displayName": "Skydive Browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Automate Chrome and Chromium in background tabs with accessibility diffs, visual inspection and streamed actions.",
   "author": {
     "name": "pbc1017",

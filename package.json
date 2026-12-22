@@ -1,6 +1,6 @@
 {
   "name": "skydive-browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Automate Chromium over CDP with per-agent tab leases, accessibility snapshots, and streaming actions via CLI or MCP.",
   "license": "MIT",
   "author": "pbc1017",
