@@ -659,6 +659,22 @@ test('scroll past a tall table in a nested pane and re-check headings without re
   assert.equal(await page.locator('main').evaluate(el => el.scrollTop), 1400)
 })
 
+test('scroll_xy waits for delayed wheel movement without adding a fallback delta', async t => {
+  const { page, run } = await fixture(
+    t,
+    `<main id="pane" style="height:120px;overflow:auto"><div style="height:900px"></div></main>
+    <script>
+      pane.addEventListener('wheel', event => {
+        event.preventDefault()
+        setTimeout(() => pane.scrollTop += 75, 100)
+      }, {passive:false})
+    </script>`,
+  )
+  const result = await run('scroll_xy 100 50 down 200')
+  assert.equal(result.effect, 'changed')
+  assert.equal(await page.locator('main').evaluate(el => el.scrollTop), 75)
+})
+
 test('scroll_xy respects wheel handler movement and falls back only with horizontal room', async t => {
   const { page, run } = await fixture(
     t,

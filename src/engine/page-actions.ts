@@ -101,15 +101,26 @@ function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number
     return headings
   }
 
-  return () => {
+  // CDP can acknowledge a wheel before the compositor applies it. Only a
+  // canceled wheel is safe to replace, even if the offsets still look unchanged.
+  let wheel: WheelEvent | undefined
+  function capture(event: WheelEvent) {
+    if (event.isTrusted) wheel = event
+  }
+  window.addEventListener('wheel', capture, { capture: true, passive: true, once: true })
+
+  function finish(expired: boolean) {
     const pageMoved = scrollX !== pageX || scrollY !== pageY
     const paneMoved = () => pane.scrollLeft !== left || pane.scrollTop !== top
-    if (!pageMoved && !paneMoved() && pane.isConnected) {
+    if ((!pageMoved || pane === viewport) && pane.isConnected) {
       const rtl = dx !== 0 && getComputedStyle(pane).direction === 'rtl'
       const min = rtl ? -limit(pane) : 0
       const max = rtl ? 0 : limit(pane)
-      const position = dx ? left : top
-      if ((dx || dy) > 0 ? position < max : position > min) {
+      const start = dx ? left : top
+      const expected = Math.max(min, Math.min(max, start + (dx || dy)))
+      const current = dx ? pane.scrollLeft : pane.scrollTop
+      if (!expired && current !== expected && !(wheel?.defaultPrevented && paneMoved())) return null
+      if (wheel?.defaultPrevented && !pageMoved && !paneMoved() && expected !== start) {
         pane.scrollBy({ left: dx, top: dy, behavior: 'instant' })
       }
     }
@@ -120,6 +131,7 @@ function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number
       visibleHeadings: report ? headingsAfterWheel() : [],
     }
   }
+  return { finish, dispose: () => window.removeEventListener('wheel', capture, true) }
 }
 
 // Check both the supplied and canonical names. In particular, never send a
@@ -366,16 +378,26 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
       const dy = direction === 'up' ? -px : direction === 'down' ? px : 0
       const { x, y } = point
       const wheel = await page.evaluateHandle(prepareWheel, { x, y, dx, dy, report })
-      cleanups.push(() => wheel.dispose())
+      cleanups.push(async () => {
+        try {
+          await wheel.evaluate(handle => handle.dispose())
+        } finally {
+          await wheel.dispose()
+        }
+      })
       if (!valid()) return { failure: 'STALE_EPOCH' }
       await session.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: dx, deltaY: dy })
-      // Chromium acknowledges wheels before paint. Use the host clock even
-      // when background tabs have suspended animation frames and timers.
-      await delay(50)
-      if (!valid()) return { failure: 'STALE_EPOCH' }
-      const { moved, scrolled, visibleHeadings } = await wheel.evaluate(finish => finish())
-      effect = moved ? 'changed' : 'unchanged'
-      if (report) value = { scrolled, visibleHeadings: visibleHeadings.map(safeText) }
+      // Background tabs can suspend animation frames and page timers.
+      const deadline = performance.now() + 350
+      for (;;) {
+        await delay(25)
+        if (!valid()) return { failure: 'STALE_EPOCH' }
+        const result = await wheel.evaluate((handle, expired) => handle.finish(expired), performance.now() >= deadline)
+        if (!result) continue
+        effect = result.moved ? 'changed' : 'unchanged'
+        if (report) value = { scrolled: result.scrolled, visibleHeadings: result.visibleHeadings.map(safeText) }
+        break
+      }
       break
     }
     case 'click_xy':
