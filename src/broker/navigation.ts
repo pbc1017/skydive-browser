@@ -64,7 +64,18 @@ export async function ensureCommittedNavigation(
     return
   }
   await delay(400)
-  if (!(await probe())) return
+  if (!(await probe())) {
+    if (failed && waitUntil !== 'commit') {
+      // The document committed during the grace period. Never replay its navigation.
+      try {
+        await page.waitForLoadState(waitUntil, { timeout: 8000, ...(signal && { signal }) })
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!(error instanceof Error && error.name === 'TimeoutError')) throw new Error('Initial navigation failed')
+      }
+    }
+    return
+  }
   const expected = url ?? (await bounded(popupGet(page)).catch(() => undefined))
   if (!expected || !/^https?:\/\//i.test(expected)) return
   signal?.throwIfAborted()

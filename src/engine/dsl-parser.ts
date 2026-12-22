@@ -101,7 +101,7 @@ function scrollArgs(arg: string) {
 }
 
 export function urlMatcher(pattern: string): (url: URL) => boolean {
-  const literal = /^\/(.+)\/([dgimsuvy]*)$/.exec(pattern)
+  const literal = /^\/((?:\\\/|[^/])+)\/([gimsuy]*)$/.exec(pattern)
   if (literal?.[1]) {
     const regex = new RegExp(literal[1], literal[2])
     return url => {
@@ -109,7 +109,7 @@ export function urlMatcher(pattern: string): (url: URL) => boolean {
       return regex.test(url.href)
     }
   }
-  if (/[*?]/.test(pattern)) {
+  if (pattern.includes('*')) {
     const source = pattern
       .replace(/[.+^${}()|[\]\\]/g, '\\$&')
       .replaceAll('*', '.*')

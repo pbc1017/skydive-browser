@@ -94,7 +94,7 @@ $profileDir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 & $chrome --remote-debugging-port=9222 "--user-data-dir=$profileDir"
 ```
 
-The default endpoint is `http://127.0.0.1:9222`. Override `SKYDIVE_BROWSER_CDP_URL` in the daemon environment for another HTTP or browser WebSocket endpoint. MCP starts the daemon at `http://127.0.0.1:9340` on first use. For a custom port, set `PORT` on the daemon and `SKYDIVE_BROWSER_DAEMON_URL` on clients.
+The default endpoint is `http://127.0.0.1:9222`. Override `SKYDIVE_BROWSER_CDP_URL` in the daemon environment for another HTTP or browser WebSocket endpoint. MCP starts the daemon at `http://127.0.0.1:9340` on first use. For a custom port, set `PORT` on the daemon and `SKYDIVE_BROWSER_DAEMON_URL` on clients (fallback: `SKYDIVE_BROWSER_URL`).
 
 ### 2. Install as a Plugin
 
@@ -189,19 +189,19 @@ Each MCP session gets its own agent ID. Give concurrent CLI users distinct `--ag
 1. `tab_open` opens and leases a background tab. For an existing tab, use `tab_list` to find its exact `tabId`, then `tab_claim`. Listing does not attach to pages.
 2. Pass `tabIds` in `t1`, `t2`, … order, or repeat `--tab TARGET_ID` in the CLI. Omitting the list selects all your leases. Actions run in order within a tab and concurrently across independent tabs.
 3. Renew with `tab_claim` before expiry (default 60 seconds, configurable via `ttlMs`). On a `409` or `423` lease conflict, wait or use another tab.
-4. `tab_release` leaves the tab open. Use `tab_close` for temporary tabs you own. MCP shutdown releases leases. Leases coordinate cooperating agents; they provide no authentication or separate cookie stores.
+4. `tab_close` requires a tab you opened and a continuous lease. Use `tab_release` for borrowed tabs or to leave a tab open. MCP shutdown releases leases. Leases coordinate cooperating agents; they provide no authentication or separate cookie stores.
 
 ### Local HTTP clients
 
 `GET /profiles` (MCP `browser_profiles`) returns `{ "profiles": [{ "name": "default", "cdpContextId": "", "connected": true }] }` for a browser with a single default context. Select a profile by `name`. `POST /tabs/open` (MCP `tab_open`) takes `agentId`, `url`, optional `profile` and `waitUntil` (`commit` by default, `domcontentloaded` or `load`). MCP supplies its own `agentId`. The same wait condition applies on navigation recovery.
 
-Send JSON to the following routes with the lease's `agentId` and the exact `tabId` returned by open or claim. Failures return HTTP 4xx/5xx and `{ "ok": false, "error": "..." }`.
+Use the exact `tabId` from open or claim in the path. Send only `agentId` and the fields below in the JSON body. Unknown fields return HTTP 400. Failures return HTTP 4xx/5xx and `{ "ok": false, "error": "..." }`.
 
-| POST route                             | Additional fields     | Success                                                                                                                                 |
-| -------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `/tabs/:tabId/focus` (MCP `tab_focus`) | None                  | `{ ok: true }` brings the tab forward for user interaction.                                                                             |
-| `/tabs/:tabId/eval` (HTTP only)        | `expression`          | `{ ok: true, value }` awaits a promise and returns JSON directly, with `undefined` mapped to `null`. The DSL size limit does not apply. |
-| `/tabs/:tabId/cookies` (HTTP only)     | Optional `urls` array | `{ ok: true, cookies }` returns cookies for those URLs, defaulting to the page and its frames.                                          |
+| POST route                             | Additional fields     | Success                                                                                                                         |
+| -------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `/tabs/:tabId/focus` (MCP `tab_focus`) | None                  | `{ ok: true }` brings the tab forward for user interaction.                                                                     |
+| `/tabs/:tabId/eval` (HTTP only)        | `expression`          | `{ ok: true, value }` awaits promises and maps `undefined` to `null`. The serialized JSON value is limited to 1 MiB (HTTP 413). |
+| `/tabs/:tabId/cookies` (HTTP only)     | Optional `urls` array | `{ ok: true, cookies }` accepts a nonempty list of HTTP(S) URLs across origins. Omit `urls` for the page and its frames.        |
 
 These calls return raw data to the local caller. Keep responses out of logs and model prompts. A lease does not isolate cookies within a browser context. After an evaluation timeout (30 seconds) or disconnect, verify the outcome before retrying; page code may still have side effects.
 
@@ -234,7 +234,7 @@ Use `stream_task` when each observation determines what to do next. Supply `task
 
 **Native dialogs:** arm the next alert, confirm, prompt or beforeunload on that tab **before** the triggering action. Each choice applies once. Unarmed dialogs are dismissed and reported.
 
-**URL waits:** `wait_url <pattern> [timeoutMs]` checks the current URL and subsequent main-frame commits. Use a substring like `/oauth/callback`, a JavaScript regex like `/callback$/i`, or a full-URL glob (`*` matches any sequence, `?` one character). JSON-quote patterns containing spaces. The default is 10,000 ms (range 50–30,000). `URL_TIMEOUT` stops that tab's batch. After a redirect, inspect the new page in a fresh batch before using refs.
+**URL waits:** `wait_url <pattern> [timeoutMs]` checks the current URL and subsequent main-frame commits. Regex literals like `/complete$/i` require escaped internal slashes (`\/`) and support `gimsuy` flags. Otherwise, only patterns containing `*` are full-URL globs (`*` matches any sequence, `?` one character). Other patterns, including `/oauth/callback/` and `/callback?code=`, are literal substrings. JSON-quote patterns containing spaces. The default is 10,000 ms (range 50–30,000). `URL_TIMEOUT` stops that tab's batch. After a redirect, inspect the new page in a fresh batch before using refs.
 
 **Downloads:** put `wait_download` **after** the click in the same batch. It consumes one download from that tab, even if already complete. Check the filename, final state, sanitized URL and path when available. The browser keeps its save settings. The default timeout is 10,000 ms (range 500–30,000); `DOWNLOAD_TIMEOUT` stops that tab's batch.
 

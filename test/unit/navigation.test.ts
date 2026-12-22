@@ -56,6 +56,26 @@ test('tab_open: intentional blank, committed and late commits never retry', asyn
   }
 })
 
+test('tab_open waits for the requested load state after a failed goto commits late without retrying', async t => {
+  for (const waitUntil of ['commit', 'domcontentloaded', 'load']) {
+    const goto = t.mock.fn(async () => {
+      throw new Error('Navigation timed out')
+    })
+    const waitForLoadState = t.mock.fn(async (_state: string, _options: unknown) => {})
+    const { post } = await dynamicFixture(t, [], tab => {
+      navigationMock(tab, 'settle')
+      Object.assign(tab.page, { goto, waitForLoadState })
+    })
+    const lease = await post('/tabs/open', { url: navigationUrl, waitUntil })
+    assert.equal(lease.recovered, undefined)
+    assert.equal(goto.mock.callCount(), 1)
+    assert.deepEqual(
+      waitForLoadState.mock.calls.map(call => call.arguments),
+      waitUntil === 'commit' ? [] : [[waitUntil, { timeout: 8000 }]],
+    )
+  }
+})
+
 test('tab_open: a blank documentURL is sufficient unless Chrome reports an unreachable URL', async t => {
   for (const unreachable of [true, false]) {
     let attempts = 0

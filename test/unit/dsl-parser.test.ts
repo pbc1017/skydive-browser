@@ -67,6 +67,20 @@ test('wait_url distinguishes path substrings from regex literals', () => {
   assert.ok(!matches(new URL('https://example.org/oauth/callback/next')))
 })
 
+test('wait_url treats path separators and query delimiters literally outside regex and glob patterns', () => {
+  for (const [pattern, match, miss] of [
+    ['/oauth/callback/', '/oauth/callback/next', '/oauth/callback'],
+    ['/auth/id', '/auth/id/123', '/auth/other'],
+    ['/callback?code=', '/callback?code=123', '/callbackXcode=123'],
+    ['/complete$/i', '/COMPLETE', '/complete/next'],
+  ] as const) {
+    parseLine(`t1 wait_url ${pattern}`)
+    const matches = urlMatcher(pattern)
+    assert.ok(matches(new URL(match, 'https://example.org')), pattern)
+    assert.ok(!matches(new URL(miss, 'https://example.org')), pattern)
+  }
+})
+
 test('wait_url rejects malformed arguments and regex literals before dispatch', () => {
   for (const input of [
     '',

@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { request } from './client.ts'
+import pkg from '../package.json' with { type: 'json' }
+import { daemonUrl, localDaemon, request } from './client.ts'
 import { configuredProvider, providers } from './config/env.ts'
 import { consoleOptions, networkOptions } from './observation/diagnostics.ts'
 import { isMain } from './shared/entrypoint.ts'
@@ -15,8 +16,7 @@ import { navigationWaits, profilePattern } from './types.ts'
 
 export async function ensureDaemon() {
   const signal = AbortSignal.timeout(5000)
-  const local = 'http://127.0.0.1:9340'
-  const base = new URL(process.env.SKYDIVE_BROWSER_DAEMON_URL ?? local)
+  const base = new URL(daemonUrl())
   let started = false
   while (true) {
     try {
@@ -25,7 +25,7 @@ export async function ensureDaemon() {
       return
     } catch (error) {
       if (
-        base.origin !== local ||
+        base.origin !== localDaemon ||
         !(error instanceof Error) ||
         (error.cause as NodeJS.ErrnoException | undefined)?.code !== 'ECONNREFUSED'
       )
@@ -54,7 +54,7 @@ export async function ensureDaemon() {
 export async function startMcp() {
   await ensureDaemon()
   const agentId = `mcp-${randomUUID()}`
-  const server = new McpServer({ name: 'skydive-browser', version: '0.1.0' })
+  const server = new McpServer({ name: 'skydive-browser', version: pkg.version })
   const profile = z.string().regex(profilePattern).optional()
   const waitUntil = z.enum(navigationWaits).default('commit')
   const tabId = z.string().regex(/^[\w-]+$/)
@@ -76,11 +76,16 @@ export async function startMcp() {
   const tools = [
     ['browser_profiles', 'List available browser profiles.', {}, 'profiles'],
     ['tab_list', 'List browser tabs without attaching.', { profile }, 'list'],
-    ['tab_open', 'Open and lease a background tab.', { profile, url: z.string(), ttlMs, waitUntil }, 'open'],
+    [
+      'tab_open',
+      'Open and lease a background tab. Set waitUntil to commit (default), domcontentloaded or load.',
+      { profile, url: z.string(), ttlMs, waitUntil },
+      'open',
+    ],
     ['tab_claim', 'Claim a tab or renew its lease.', { tabId, ttlMs }, 'claim'],
     ['tab_focus', 'Bring an owned tab to the front for user interaction.', target, 'focus'],
     ['tab_release', 'Release a lease; leave the tab open.', target, 'release'],
-    ['tab_close', 'Close an owned tab.', target, 'close'],
+    ['tab_close', 'Close a tab you opened and still lease.', target, 'close'],
     [
       'tab_snapshot',
       'Read AX refs and epoch. Optionally return only changes.',

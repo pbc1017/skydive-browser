@@ -106,7 +106,7 @@ async function broker(t: TestContext, makeLive?: Parameters<typeof createDaemon>
   }
 }
 
-test('MCP: open, expire, reclaim, then close a surviving target after a synthetic page close', async t => {
+test('MCP: an expired lease can be reclaimed but cannot close the tab after reconnect', async t => {
   const b = await broker(t)
   const client = new Client({ name: 'lease-test', version: '1' })
   try {
@@ -130,12 +130,22 @@ test('MCP: open, expire, reclaim, then close a surviving target after a syntheti
     b.page.emit('close')
     b.disconnect()
     b.advance(1000)
-    assert.deepEqual(await call('tab_close', { tabId }), { closed: true })
-    assert.deepEqual(b.closed, [tabId])
+    assert.ok((await client.callTool({ name: 'tab_close', arguments: { tabId } })).isError)
+    assert.deepEqual(b.closed, [])
+    assert.deepEqual(await call('tab_release', { tabId }), { released: true })
     assert.deepEqual(b.locks.listByAgent(agentId), [])
   } finally {
     await client.close()
   }
+})
+
+test('the creator can still close a leased target after reconnect', async t => {
+  const b = await broker(t)
+  assert.equal((await b.post('/tabs/open', { url: 'about:blank' })).status, 200)
+  b.page.emit('close')
+  b.disconnect()
+  assert.deepEqual(await (await b.post('/tabs/target/close')).json(), { closed: true })
+  assert.deepEqual(b.closed, ['target'])
 })
 
 test('a real target close releases the lease; foreign and expired leases cannot close', async t => {
@@ -165,8 +175,8 @@ test('a detached page does not release a listed target, and an old inventory can
   const next = { agentId: 'next' }
   assert.equal((await b.post('/tabs/target/claim', next)).status, 200)
   inventory.resolve([])
-  assert.equal((await b.post('/tabs/target/close', next)).status, 200)
-  assert.deepEqual(b.closed, ['target'])
+  assert.deepEqual(await (await b.post('/tabs/target/release', next)).json(), { released: true })
+  assert.deepEqual(b.closed, [])
 })
 
 test('auto: a connection failure preserves every earlier mutation and the original open result', async () => {

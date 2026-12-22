@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import pkg from '../../package.json' with { type: 'json' }
 import type { BrowserAdapter } from '../../src/broker/cdp.ts'
 import { LockManager } from '../../src/broker/lock-manager.ts'
 import { createDaemon } from '../../src/daemon.ts'
@@ -86,7 +87,7 @@ test('daemon REST: leased operations, observation, layout, check-ref, close, rel
   const run1 = post('/dsl', { dsl: 't1 wait first' })
   await first.promise
   for (const op of ['eval', 'cookies', 'focus']) {
-    const res = await post(`/tabs/tab/${op}`, { expression: '1' })
+    const res = await post(`/tabs/tab/${op}`, op === 'eval' ? { expression: '1' } : {})
     assert.equal(res.status, 409)
     assert.deepEqual(await res.json(), { ok: false, error: 'Tab operation in progress' })
   }
@@ -100,7 +101,11 @@ test('daemon REST: leased operations, observation, layout, check-ref, close, rel
   assert.equal((await post('/tabs/tab/claim')).status, 200)
   assert.deepEqual(await (await post('/agents/a/release-all')).json(), { released: 1 })
   assert.equal((await post('/tabs/tab/claim', {}, 'b')).status, 200)
-  assert.equal((await post('/tabs/tab/close', {}, 'b')).status, 200)
+  assert.equal((await post('/tabs/tab/close', {}, 'b')).status, 409)
+  assert.deepEqual(closed, [])
+  assert.deepEqual(await (await post('/tabs/tab/release', {}, 'b')).json(), { released: true })
+  await post('/tabs/open', { url: 'about:blank' })
+  assert.deepEqual(await (await post('/tabs/tab/close')).json(), { closed: true })
   assert.deepEqual(closed, ['tab'])
 })
 
@@ -110,16 +115,22 @@ test('HTTP session actions validate inputs and reject other agents before dispat
   const send = t.mock.fn(async () => ({}))
   Object.assign(parent.session, { send })
   for (const op of ['eval', 'cookies', 'focus']) {
-    const res = await request(`/tabs/parent/${op}`, { expression: '1', agentId: 'other' })
+    const res = await request(`/tabs/parent/${op}`, { agentId: 'other', ...(op === 'eval' && { expression: '1' }) })
     assert.equal(res.status, 409)
     assert.deepEqual(await res.json(), { ok: false, error: 'Tab leased by another agent' })
   }
   for (const [op, input] of [
     ['eval', { expression: ' ' }],
     ['eval', { expression: 1 }],
+    ['eval', { expression: '1', urls: ['https://example.org/'] }],
+    ['cookies', { url: 'https://example.org/' }],
+    ['cookies', { urls: [] }],
+    ['cookies', { urls: ['data:text/plain,fixture'] }],
+    ['cookies', { urls: ['https://example.org/', 'javascript:void(0)'] }],
     ['cookies', { urls: ['invalid-private-url'] }],
     ['cookies', { urls: [1] }],
     ['focus', { agentId: '' }],
+    ['focus', { expression: '1' }],
   ] as const) {
     const res = await request(`/tabs/parent/${op}`, input)
     assert.equal(res.status, 400)
@@ -162,6 +173,20 @@ test('HTTP eval returns unmodified JSON and never echoes exceptions or unsupport
     assert.match(body.error, /^Evaluation /)
     assert.doesNotMatch(JSON.stringify(body), /private|1n/)
   }
+})
+
+test('HTTP eval caps the serialized JSON value at 1 MiB in UTF-8', async t => {
+  const { post, request, parent } = await dynamicFixture(t)
+  await post('/tabs/parent/claim')
+  const value = ['é'.repeat((1024 * 1024 - 4) / 2)]
+  Object.assign(parent.session, { send: async () => ({ result: { type: 'object', value } }) })
+  const path = '/tabs/parent/eval'
+  const input = { expression: 'fixture()' }
+  assert.deepEqual(await post(path, input), { ok: true, value })
+  value[0] += 'x'
+  const res = await request(path, input)
+  assert.equal(res.status, 413)
+  assert.deepEqual(await res.json(), { ok: false, error: 'Evaluation result exceeds 1 MiB' })
 })
 
 test('HTTP eval bounds pending promises and releases the reservation after timeout', async t => {
@@ -232,7 +257,7 @@ test('HTTP eval rechecks the lease after lookup and never dispatches in a retrya
 test('HTTP cookies and focus use the leased session and return only contract fields', async t => {
   const { post, request, parent } = await dynamicFixture(t)
   await post('/tabs/parent/claim')
-  const urls = ['https://example.org/path?private#fragment']
+  const urls = ['https://example.org/path?private#fragment', 'https://api.example.org/']
   const base = { name: 'fixture', value: 'a=b?#', domain: 'example.org', path: '/' }
   const full = { ...base, expires: 0, httpOnly: true, secure: false, sameSite: 'Lax' }
   const calls: unknown[] = []
@@ -397,10 +422,13 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
       new StdioClientTransport({
         command: process.execPath,
         args: ['src/cli.ts', 'mcp'],
-        env: { SKYDIVE_BROWSER_DAEMON_URL: `http://127.0.0.1:${addr.port}` },
+        env: { SKYDIVE_BROWSER_DAEMON_URL: '', SKYDIVE_BROWSER_URL: `http://127.0.0.1:${addr.port}` },
       }),
     )
-    const names = (await client.listTools()).tools.map(tool => tool.name)
+    assert.equal(client.getServerVersion()?.version, pkg.version)
+    const { tools } = await client.listTools()
+    assert.match(tools.find(tool => tool.name === 'tab_open')?.description ?? '', /waitUntil/)
+    const names = tools.map(tool => tool.name)
     assert.equal(names.length, 16)
     assert.ok(!names.some(name => /cookie|eval/i.test(name)))
     for (const name of ['stream_task', 'stream_steer', 'stream_abort', 'stream_status']) assert.ok(names.includes(name))

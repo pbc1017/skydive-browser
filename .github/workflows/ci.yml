@@ -36,5 +36,7 @@ jobs:
       - if: runner.os != 'Linux'
         run: npx playwright-core install --only-shell chromium
       - run: npm run test:browser
+      - if: matrix.os == 'ubuntu-latest' && matrix.node == '24.x'
+        run: npm run integration
       - name: Smoke-test CLI, daemon and MCP entrypoints
         run: node .github/smoke.mjs

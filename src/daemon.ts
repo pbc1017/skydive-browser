@@ -33,8 +33,15 @@ const id = z.string().trim().min(1).max(256)
 const profile = z.string().regex(profilePattern).optional()
 const agent = z.object({ agentId: id })
 const sessionRoute = /^\/tabs\/([^/]+)\/(eval|cookies|focus)$/
-const evaluate = agent.extend({ expression: z.string().refine(text => !!text.trim()) })
-const cookies = agent.extend({ urls: z.array(z.url()).optional() })
+const sessionAgent = agent.strict()
+const evaluate = sessionAgent.extend({ expression: z.string().refine(text => !!text.trim()) })
+const cookies = sessionAgent.extend({
+  urls: z
+    .array(z.url({ protocol: /^https?$/ }))
+    .min(1)
+    .optional(),
+})
+const maxEvalBytes = 1024 * 1024
 const sessionTimeout = 30_000
 const readConsole = agent.extend(consoleOptions)
 const readNetwork = agent.extend(networkOptions)
@@ -100,7 +107,7 @@ class ActionDisconnected extends Error {
 function sessionInput(op: string, body: unknown) {
   if (op === 'eval') return { op, ...evaluate.parse(body) } as const
   if (op === 'cookies') return { op, ...cookies.parse(body) } as const
-  return { op: 'focus', ...agent.parse(body) } as const
+  return { op: 'focus', ...sessionAgent.parse(body) } as const
 }
 
 async function dispatchSessionAction(session: TabPage['session'], input: ReturnType<typeof sessionInput>) {
@@ -142,7 +149,14 @@ async function dispatchSessionAction(session: TabPage['session'], input: ReturnT
   ) {
     throw new HttpError(422, 'Evaluation result is not JSON')
   }
-  return { ok: true, value: result.value }
+  const value = result.value
+  if (
+    (typeof value === 'string' && value.length > maxEvalBytes) ||
+    Buffer.byteLength(JSON.stringify(value)) > maxEvalBytes
+  ) {
+    throw new HttpError(413, 'Evaluation result exceeds 1 MiB')
+  }
+  return { ok: true, value }
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
@@ -319,6 +333,13 @@ export function createDaemon(
     return state
   }
 
+  async function closeCreatedTab(tabId: string, agentId: string) {
+    if (createdBy.get(tabId) !== agentId) return false
+    await adapter.closeTab(tabId)
+    locks.forceRelease(tabId)
+    return true
+  }
+
   function tabOperations(agentId: string, signal: AbortSignal, reserve: (id: string) => void): TabOperations {
     const adopted = new Set<string>()
     async function attach(tab: TabPage, url?: string) {
@@ -381,10 +402,7 @@ export function createDaemon(
       },
       async close(id) {
         requireOwner(id, agentId)
-        if (createdBy.get(id) !== agentId) return false
-        await adapter.closeTab(id)
-        locks.forceRelease(id)
-        return true
+        return closeCreatedTab(id, agentId)
       },
     }
   }
@@ -707,8 +725,7 @@ export function createDaemon(
       if (op === 'release') return { released: locks.release(tabId, agentId) }
       locks.assertOwner(tabId, agentId)
       if (op === 'close') {
-        await adapter.closeTab(tabId)
-        locks.forceRelease(tabId)
+        if (!(await closeCreatedTab(tabId, agentId))) throw new HttpError(409, 'Cannot close a borrowed tab')
         return { closed: true }
       }
       return await readTab(tabId, async tab => {
