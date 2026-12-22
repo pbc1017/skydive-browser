@@ -101,9 +101,8 @@ function scrollArgs(arg: string) {
 }
 
 export function urlMatcher(pattern: string): (url: URL) => boolean {
-  const literal = /^\/(.*)\/([a-z]*)$/i.exec(pattern)
-  if (literal) {
-    if (!literal[1]) throw new SyntaxError('Empty URL regex')
+  const literal = /^\/(.+)\/([dgimsuvy]*)$/.exec(pattern)
+  if (literal?.[1]) {
     const regex = new RegExp(literal[1], literal[2])
     return url => {
       regex.lastIndex = 0

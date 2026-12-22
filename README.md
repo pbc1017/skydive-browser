@@ -234,7 +234,7 @@ Use `stream_task` when each observation determines what to do next. Supply `task
 
 **Native dialogs:** arm the next alert, confirm, prompt or beforeunload on that tab **before** the triggering action. Each choice applies once. Unarmed dialogs are dismissed and reported.
 
-**URL waits:** `wait_url <pattern> [timeoutMs]` checks the current URL and subsequent main-frame commits. Use `/regex/flags`, a full-URL glob (`*` matches any sequence, `?` one character), or a substring. For a path substring such as `auth/callback`, omit the leading slash to avoid regex delimiters. JSON-quote patterns containing spaces. The default is 10,000 ms (range 50–30,000). `URL_TIMEOUT` stops that tab's batch. After a redirect, inspect the new page in a fresh batch before using refs.
+**URL waits:** `wait_url <pattern> [timeoutMs]` checks the current URL and subsequent main-frame commits. Use a substring like `/oauth/callback`, a JavaScript regex like `/callback$/i`, or a full-URL glob (`*` matches any sequence, `?` one character). JSON-quote patterns containing spaces. The default is 10,000 ms (range 50–30,000). `URL_TIMEOUT` stops that tab's batch. After a redirect, inspect the new page in a fresh batch before using refs.
 
 **Downloads:** put `wait_download` **after** the click in the same batch. It consumes one download from that tab, even if already complete. Check the filename, final state, sanitized URL and path when available. The browser keeps its save settings. The default timeout is 10,000 ms (range 500–30,000); `DOWNLOAD_TIMEOUT` stops that tab's batch.
 

@@ -55,6 +55,18 @@ test('wait_url: quoted patterns, anchored globs, repeatable regex and substring 
   assert.ok(!urlMatcher('*/v?+ok')(url))
 })
 
+test('wait_url distinguishes path substrings from regex literals', () => {
+  for (const path of ['/oauth/callback', '/app/home', '/login/done', '/ok/z', '//']) {
+    parseLine(`t1 wait_url ${path} 5000`)
+    const matches = urlMatcher(path)
+    assert.ok(matches(new URL(`https://example.org/prefix${path}/next`)))
+    assert.ok(!matches(new URL('about:blank')))
+  }
+  const matches = urlMatcher('/callback$/i')
+  assert.ok(matches(new URL('https://example.org/oauth/CALLBACK')))
+  assert.ok(!matches(new URL('https://example.org/oauth/callback/next')))
+})
+
 test('wait_url rejects malformed arguments and regex literals before dispatch', () => {
   for (const input of [
     '',
@@ -67,10 +79,9 @@ test('wait_url rejects malformed arguments and regex literals before dispatch', 
     ' a 30001',
     ' a 50.5',
     ' a -50',
-    ' //',
+    ' /[unclosed/i',
     ' /[/i',
     ' /ok/ii',
-    ' /ok/z',
     ' "/(/"',
   ])
     assert.throws(() => parseLine(`t1 wait_url${input}`), SyntaxError, input)
