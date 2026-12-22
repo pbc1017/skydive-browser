@@ -84,6 +84,24 @@ export async function startMcp() {
     ],
     ['tab_claim', 'Claim a tab or renew its lease.', { tabId, ttlMs }, 'claim'],
     ['tab_focus', 'Bring an owned tab to the front for user interaction.', target, 'focus'],
+    [
+      'tab_eval',
+      'Evaluate JavaScript immediately in a leased tab (awaitPromise, JSON result up to 1 MiB).',
+      { tabId, expression: z.string().refine(s => !!s.trim()) },
+      'eval',
+    ],
+    [
+      'tab_cookies',
+      'Read cookies (including HttpOnly) from the leased tab’s CDP session. Opt in with SKYDIVE_BROWSER_ENABLE_COOKIE_TOOL=1.',
+      {
+        tabId,
+        urls: z
+          .array(z.url({ protocol: /^https?$/ }))
+          .min(1)
+          .optional(),
+      },
+      'cookies',
+    ],
     ['tab_release', 'Release a lease; leave the tab open.', target, 'release'],
     ['tab_close', 'Close a tab you opened and still lease.', target, 'close'],
     [
@@ -147,6 +165,7 @@ export async function startMcp() {
   const lifetime = new AbortController()
   let closing = false
   for (const [name, description, schema, op] of tools) {
+    if (op === 'cookies' && process.env.SKYDIVE_BROWSER_ENABLE_COOKIE_TOOL !== '1') continue
     const inputSchema: Record<string, z.ZodType> = schema
     server.registerTool(name, { description, inputSchema }, async (input, { signal }) => {
       const { tabId, runId, ...body } = input

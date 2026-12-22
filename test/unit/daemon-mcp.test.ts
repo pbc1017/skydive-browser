@@ -391,6 +391,66 @@ test('REST async stream: owner-only steer, status, abort and cancellation cleanu
   assert.equal(sessions.length, 2)
 })
 
+for (const flag of [undefined, 'true', '1']) {
+  test(`MCP stdio: leased eval and cookie access with flag ${flag ?? 'unset'}`, async t => {
+    const client = new Client({ name: 'test', version: '1' })
+    t.after(() => client.close())
+    const { base, parent, post } = await dynamicFixture(t)
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: ['src/cli.ts', 'mcp'],
+        env: {
+          SKYDIVE_BROWSER_DAEMON_URL: base,
+          ...(flag !== undefined && { SKYDIVE_BROWSER_ENABLE_COOKIE_TOOL: flag }),
+        },
+      }),
+    )
+    const names = (await client.listTools()).tools.map(tool => tool.name)
+    assert.equal(names.length, flag === '1' ? 18 : 17)
+    assert.ok(names.includes('tab_eval'))
+    assert.equal(names.includes('tab_cookies'), flag === '1')
+    const call = (name: string, args = {}) => client.callTool({ name, arguments: { tabId: 'parent', ...args } })
+    const expression = '  Promise.resolve({ count: 3 })  '
+    assert.equal((await call('tab_eval', { expression })).isError, true)
+    await post('/tabs/parent/claim')
+    for (const name of flag === '1' ? ['tab_eval', 'tab_cookies'] : ['tab_eval']) {
+      const foreign = await call(name, { agentId: 'a', ...(name === 'tab_eval' && { expression }) })
+      assert.equal(foreign.isError, true)
+      assert.match(JSON.stringify(foreign.content), /HTTP 409: .*Tab leased by another agent/)
+    }
+    await post('/tabs/parent/release')
+    assert.ok(!(await call('tab_claim')).isError)
+    const calls: unknown[] = []
+    Object.assign(parent.session, {
+      async send(method: string, params: unknown) {
+        calls.push([method, params])
+        return method === 'Runtime.evaluate' ? { result: { type: 'object', value: { count: 3 } } } : { cookies: [] }
+      },
+    })
+    assert.equal((await call('tab_eval', { expression: ' ' })).isError, true)
+    assert.deepEqual((await call('tab_eval', { expression })).content, [
+      { type: 'text', text: JSON.stringify({ ok: true, value: { count: 3 } }) },
+    ])
+    assert.deepEqual(calls, [
+      ['Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, timeout: 30000 }],
+    ])
+    calls.length = 0
+    if (flag !== '1') {
+      assert.equal((await call('tab_cookies')).isError, true)
+      assert.deepEqual(calls, [])
+      return
+    }
+    const urls = ['https://example.org/', 'http://example.com/path']
+    for (const input of [{}, { urls }]) assert.ok(!(await call('tab_cookies', input)).isError)
+    for (const urls of [[], ['file:///']]) assert.equal((await call('tab_cookies', { urls })).isError, true)
+    assert.deepEqual(calls, [
+      ['Network.getCookies', {}],
+      ['Network.getCookies', { urls }],
+    ])
+  })
+}
+
 test('MCP stdio: stream controls, isolated identity and lease returned on EOF', async t => {
   isolatedEnv(t)
   const tab = fakeTab()
@@ -429,8 +489,6 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
     const { tools } = await client.listTools()
     assert.match(tools.find(tool => tool.name === 'tab_open')?.description ?? '', /waitUntil/)
     const names = tools.map(tool => tool.name)
-    assert.equal(names.length, 16)
-    assert.ok(!names.some(name => /cookie|eval/i.test(name)))
     for (const name of ['stream_task', 'stream_steer', 'stream_abort', 'stream_status']) assert.ok(names.includes(name))
     const call = async (name: string, args: object) => {
       const response = await client.callTool({ name, arguments: { ...args } })

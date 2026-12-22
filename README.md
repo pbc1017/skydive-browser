@@ -197,11 +197,13 @@ Each MCP session gets its own agent ID. Give concurrent CLI users distinct `--ag
 
 Use the exact `tabId` from open or claim in the path. Send only `agentId` and the fields below in the JSON body. Unknown fields return HTTP 400. Failures return HTTP 4xx/5xx and `{ "ok": false, "error": "..." }`.
 
-| POST route                             | Additional fields     | Success                                                                                                                         |
-| -------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `/tabs/:tabId/focus` (MCP `tab_focus`) | None                  | `{ ok: true }` brings the tab forward for user interaction.                                                                     |
-| `/tabs/:tabId/eval` (HTTP only)        | `expression`          | `{ ok: true, value }` awaits promises and maps `undefined` to `null`. The serialized JSON value is limited to 1 MiB (HTTP 413). |
-| `/tabs/:tabId/cookies` (HTTP only)     | Optional `urls` array | `{ ok: true, cookies }` accepts a nonempty list of HTTP(S) URLs across origins. Omit `urls` for the page and its frames.        |
+| POST route                                                                                                         | Additional fields     | Success                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `/tabs/:tabId/focus` (MCP `tab_focus`)                                                                             | None                  | `{ ok: true }` brings the tab forward for user interaction.                                                                     |
+| `/tabs/:tabId/eval` (MCP `tab_eval`)                                                                               | `expression`          | `{ ok: true, value }` awaits promises and maps `undefined` to `null`. The serialized JSON value is limited to 1 MiB (HTTP 413). |
+| `/tabs/:tabId/cookies` (HTTP only by default; opt-in MCP `tab_cookies` via `SKYDIVE_BROWSER_ENABLE_COOKIE_TOOL=1`) | Optional `urls` array | `{ ok: true, cookies }` accepts a nonempty list of HTTP(S) URLs across origins. Omit `urls` for the page and its frames.        |
+
+MCP cookie access is off by default because prompt injection could trick an agent into exposing HttpOnly session cookies. To opt in, set `SKYDIVE_BROWSER_ENABLE_COOKIE_TOOL=1` in the MCP server process environment before startup.
 
 These calls return raw data to the local caller. Keep responses out of logs and model prompts. A lease does not isolate cookies within a browser context. After an evaluation timeout (30 seconds) or disconnect, verify the outcome before retrying; page code may still have side effects.
 
