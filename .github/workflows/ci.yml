@@ -9,6 +9,57 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history for secrets
+        shell: bash
+        run: |
+          scan_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$scan_dir"' EXIT
+          archive="$scan_dir/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
+            "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$scan_dir" gitleaks
+          "$scan_dir/gitleaks" git --redact=100 --no-banner --log-opts=HEAD
+      - name: Check tracked files for hardcoded home paths
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          home_path = re.compile(rb"/(?:Users|home)/[A-Za-z0-9_.-]+")
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          matches = []
+          for name in filter(None, tracked):
+              path = Path(os.fsdecode(name))
+              if "examples" in path.parts[:-1] or "example" in path.name.split("."):
+                  continue
+              if path.is_symlink():
+                  content = os.fsencode(os.readlink(path))
+              elif path.is_dir():
+                  continue  # A submodule is tracked as a commit, not a file.
+              else:
+                  content = path.read_bytes()
+              if home_path.search(content):
+                  matches.append(path)
+
+          if matches:
+              for path in matches:
+                  print(f"Hardcoded home path in {str(path)!r}")
+              raise SystemExit(1)
+          PY
+
   check:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
