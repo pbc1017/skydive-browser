@@ -7,6 +7,7 @@ import type { EpochWatcher } from '../guard/epoch-watcher.ts'
 import { diffSnapshots } from '../observation/ax-diff.ts'
 import { readAx, type SnapshotOptions, takeSnapshot } from '../observation/ax-snapshot.ts'
 import type { RefRegistry } from '../observation/ref-registry.ts'
+import type { SnapshotCache } from '../observation/snapshot-cache.ts'
 import type { ActionEffect, AxSnapshot, EpochEvent, SignedRef } from '../types.ts'
 import type { Command, TabCommand } from './dsl-parser.ts'
 import { center, pinLocator, runPageAction } from './page-actions.ts'
@@ -20,6 +21,7 @@ export interface Observation {
   tab: TabPage
   watcher: EpochWatcher
   registry: RefRegistry
+  cache?: SnapshotCache
   previous?: { agentId: string; snapshot: AxSnapshot }
 }
 
@@ -33,6 +35,7 @@ export interface TabOperations {
 
 export async function observe(state: Observation, options: SnapshotOptions = {}) {
   const { watcher, tab, registry } = state
+  state.cache?.resetDocuments()
   trackEvents(tab)
   for (let i = 0; i < 3; i++) {
     const epoch = watcher.epoch
@@ -179,6 +182,9 @@ export class TabRouter {
         }
       }
       const events = trackEvents(state.tab)
+      // Invalidate before dispatch, including failures with uncertain effects.
+      if (['goto', 'reload', 'back', 'forward', 'peek'].includes(command.action)) state.cache?.resetDocuments()
+      else state.cache?.invalidate()
       const result = await this.execute(state, command, events)
       events.report(result)
       return result

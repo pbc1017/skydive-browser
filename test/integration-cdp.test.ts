@@ -55,6 +55,40 @@ test('CDP — local background fixtures only', async t => {
     await t.test('one cold and three warm opens', async () => {
       t.diagnostic(JSON.stringify(await openTimes(env)))
     })
+    await t.test('HTTP: cached snapshots skip frame walks and track both renderers', { timeout: 10000 }, async t => {
+      const remote = (await serve(t, '<button>Remote</button>')).replace('127.0.0.1', 'localhost')
+      const { tab, tabId, agentId, page, close } = await env.open('cache', '/rerender?manual')
+      t.after(close)
+      await page.setContent(`<section><button>Local</button></section><iframe src="${remote}/"></iframe>`)
+      const snapshot = () => env.post<{ cacheHit: boolean; text: string }>(`/tabs/${tabId}/snapshot`, { agentId })
+      assert.match((await snapshot()).text, /Remote/)
+      const walks = t.mock.method(defined(tab.frames), 'visible')
+      assert.equal((await snapshot()).cacheHit, true)
+      assert.equal(walks.mock.callCount(), 0)
+      // Playwright evaluation and the observer use different CDP sessions.
+      const modified = new Promise<void>(resolve => tab.session.once('DOM.attributeModified', () => resolve()))
+      await page.evaluate(() => {
+        document.querySelector('button')?.setAttribute('aria-label', 'Updated')
+      })
+      await modified
+      const local = await snapshot()
+      assert.equal(local.cacheHit, false)
+      assert.match(local.text, /Updated/)
+      assert.equal((await snapshot()).cacheHit, true)
+      const child = defined(page.frame({ url: `${remote}/` }))
+      const [target] = await defined(walks.mock.calls[0]?.result)
+      const removed = new Promise<void>(resolve =>
+        defined(target).session.once('DOM.childNodeRemoved', () => resolve()),
+      )
+      await child.evaluate(() => {
+        document.querySelector('button')?.firstChild?.replaceWith('Changed')
+      })
+      await removed
+      const updated = await snapshot()
+      assert.equal(updated.cacheHit, false)
+      assert.match(updated.text, /Changed/)
+      assert.equal(walks.mock.callCount(), 2)
+    })
     await t.test('HTTP: owned session evaluates once, filters fixture cookies and brings the tab forward', async () => {
       const { tabId, agentId, page, close } = await env.open('session', '/rerender?manual')
       const post = (op: string, input = {}) => env.post(`/tabs/${tabId}/${op}`, { agentId, ...input })

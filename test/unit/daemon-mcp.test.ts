@@ -510,7 +510,7 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
     Object.assign(tab.session, {
       async send(method: string) {
         methods.push(method)
-        return method === 'Page.bringToFront' ? {} : send(method as 'Page.enable')
+        return method === 'Page.bringToFront' || method.endsWith('.enable') ? {} : send(method as 'Page.enable')
       },
     })
     assert.deepEqual(await call('tab_focus', { tabId }), { ok: true })
@@ -522,6 +522,8 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
     assert.doesNotMatch(JSON.stringify(batch.content), /nodes/)
     const full = await client.callTool({ name: 'tab_snapshot', arguments: { tabId: 'tab', verbose: true } })
     assert.match(JSON.stringify(full.content), /nodes/)
+    assert.equal((await call('tab_snapshot', { tabId, verbose: true, diff: true })).cacheHit, true)
+    assert.equal((await call('tab_snapshot', { tabId, verbose: true, forceRefresh: true })).cacheHit, false)
     Object.assign(tab.page, { waitForLoadState: async () => {} })
     const dsl = 't1 eval 1 + 2'
     assert.equal((await call('run_dsl', { dsl })).status, 'done')

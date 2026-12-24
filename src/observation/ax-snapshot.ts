@@ -4,6 +4,7 @@ import { FrameSessions } from '../broker/frames.ts'
 import { safeText, safeUrl } from '../shared/sanitize.ts'
 import type { AxNodeSummary, AxSnapshot, SignedRef } from '../types.ts'
 import type { RefRegistry } from './ref-registry.ts'
+import type { SnapshotCache } from './snapshot-cache.ts'
 
 export interface SnapshotOptions {
   scope?: ReadonlySet<number>
@@ -11,6 +12,7 @@ export interface SnapshotOptions {
   maxNodes?: number
   maxLabelChars?: number
   previous?: AxSnapshot
+  cache?: SnapshotCache
 }
 
 declare const cdp: CDPSession
@@ -172,9 +174,9 @@ export function header(snapshot: Pick<AxSnapshot, 'tabId' | 'epoch' | 'url'>) {
   return `TAB ${snapshot.tabId} v${snapshot.epoch} ${snapshot.url}`
 }
 
-export async function scopeIds(session: CDPSession, selector: string) {
-  const { root } = await session.send('DOM.getDocument', { depth: 0 })
-  const { nodeIds } = await session.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector })
+export async function scopeIds(session: CDPSession, selector: string, rootId?: number) {
+  const nodeId = rootId ?? (await session.send('DOM.getDocument', { depth: 0 })).root.nodeId
+  const { nodeIds } = await session.send('DOM.querySelectorAll', { nodeId, selector })
   const ids = new Set<number>()
   // A selector root can be absent from AX (e.g. an ignored <div>).
   for (const nodeId of nodeIds) {
@@ -189,7 +191,10 @@ export async function scopeIds(session: CDPSession, selector: string) {
   return ids
 }
 
-export async function readAx(source: TabPage | CDPSession): Promise<{
+export async function readAx(
+  source: TabPage | CDPSession,
+  observer?: SnapshotCache,
+): Promise<{
   tree: AxNode[]
   root: AxNode | undefined
   summaries: AxNodeSummary[]
@@ -205,10 +210,18 @@ export async function readAx(source: TabPage | CDPSession): Promise<{
   source.frames ??= new FrameSessions(source, root.frameId)
   const cache = source.frames
   const children = await cache.visible(frames)
+  if (observer) {
+    const sessions = new Set(children.map(child => child.session))
+    sessions.delete(session)
+    await Promise.all([...sessions].map(observer.watch))
+  }
   const groups = await Promise.all(
     children.map(async ({ frame, session, id, key }) => {
       const ax = await session.send('Accessibility.getFullAXTree', { frameId: id }).catch(() => undefined)
-      if (!ax || !cache.get(key)) return []
+      if (!ax || !cache.get(key)) {
+        observer?.invalidate()
+        return []
+      }
       const url = URL.parse(frame.url())
       const frameHint = url && /^https?:$/.test(url.protocol) ? url.hostname : 'embedded'
       return summarizeTree(ax.nodes, key, frameHint)
@@ -224,7 +237,7 @@ export async function takeSnapshot(
   epoch: number,
   options: SnapshotOptions = {},
 ): Promise<AxSnapshot> {
-  const { tree, root, summaries } = await readAx(source)
+  const { tree, root, summaries } = await readAx(source, options.cache)
   const url = root?.properties?.find(p => p.name === 'url')?.value.value
   const { scope } = options
   const query = options.query?.trim().toLowerCase()

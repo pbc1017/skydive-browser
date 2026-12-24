@@ -25,6 +25,7 @@ import { diffSnapshots } from './observation/ax-diff.ts'
 import { scopeIds, takeSnapshot } from './observation/ax-snapshot.ts'
 import { collectDiagnostics, consoleOptions, networkOptions } from './observation/diagnostics.ts'
 import { RefRegistry } from './observation/ref-registry.ts'
+import { SnapshotCache } from './observation/snapshot-cache.ts'
 import { isMain } from './shared/entrypoint.ts'
 import { safeText } from './shared/sanitize.ts'
 import { type BrowserProfile, navigationWaits, profilePattern } from './types.ts'
@@ -72,6 +73,7 @@ const snapshot = agent.extend({
   selector: z.string().optional(),
   query: z.string().optional(),
   diff: z.boolean().default(false),
+  forceRefresh: z.boolean().default(false),
 })
 const check = agent.extend({ ref: z.string().regex(/^e[1-9]\d*$/), expectedEpoch: z.int().positive().optional() })
 const run = agent.extend({
@@ -214,6 +216,7 @@ export function createDaemon(
       observations.delete(tabId)
       retired.set(tabId, { registry: state.registry.successor(), epoch: state.watcher.epoch + 1 })
       state.watcher.stop()
+      state.cache?.dispose()
     }
     diagnostics.get(tabId)?.dispose()
     diagnostics.delete(tabId)
@@ -685,6 +688,7 @@ export function createDaemon(
           signal.throwIfAborted()
           shutdown.signal.throwIfAborted()
           requireOwner(tabId, input.agentId)
+          if (input.op !== 'cookies') observations.get(tabId)?.cache?.invalidate()
           const result = await Promise.race([dispatchSessionAction(tab.session, input), timeout.promise])
           requireOwner(tabId, input.agentId)
           return result
@@ -756,29 +760,37 @@ export function createDaemon(
         }
         return { ok: true, signedRef: ref }
       }
-      const options = snapshot.parse(body)
+      const { forceRefresh, diff: wantDiff, ...options } = snapshot.parse(body)
       const epoch = state.watcher.epoch
-      const previous = state.previous
-      const current = await takeSnapshot(state.tab, state.registry, epoch, {
-        ...options,
-        scope: options.selector ? await scopeIds(state.tab.session, options.selector) : undefined,
-        previous: previous?.agentId === agentId ? previous.snapshot : undefined,
-      })
+      const previous = state.previous?.agentId === agentId ? state.previous.snapshot : undefined
+      state.cache ??= new SnapshotCache(tab)
+      const cache = state.cache
+      // The validated view options have stable field order. Diff only changes
+      // how we render the same view against the last delivered snapshot.
+      const { current, cacheHit } = await cache.read(JSON.stringify(options), epoch, previous, forceRefresh, async () =>
+        takeSnapshot(state.tab, state.registry, epoch, {
+          ...options,
+          scope: options.selector ? await scopeIds(tab.session, options.selector, cache.rootId) : undefined,
+          previous,
+          cache,
+        }),
+      )
       locks.assertOwner(tabId, agentId)
       if (epoch !== state.watcher.epoch) throw new HttpError(409, 'STALE_EPOCH')
       state.previous = { agentId, snapshot: current }
       const events = tab.events?.report()
       tab.events?.observed()
-      const diff = options.diff && previous?.agentId === agentId ? diffSnapshots(previous.snapshot, current) : undefined
+      const diff = wantDiff && previous ? diffSnapshots(previous, current) : undefined
       if (!options.verbose)
         return {
           ...events,
           epoch,
+          cacheHit,
           text: diff?.text ?? current.text.split('\n').slice(1).join('\n'),
           hasCanvasOrEmptyInteractive: current.hasCanvasOrEmptyInteractive || undefined,
           ...(!options.compact && { tabId, url: current.url }),
         }
-      return { ...current, ...diff, ...events }
+      return { ...current, ...diff, ...events, cacheHit }
     }
   }
 
@@ -842,8 +854,7 @@ export function createDaemon(
       for (const log of diagnostics.values()) log.dispose()
       diagnostics.clear()
       await openCode.close()
-      for (const state of observations.values()) state.watcher.stop()
-      observations.clear()
+      for (const id of observations.keys()) detach(id)
       await adapter.closeOpener?.()
     },
   }

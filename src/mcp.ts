@@ -114,6 +114,7 @@ export async function startMcp() {
         selector: z.string().optional(),
         query: z.string().optional(),
         diff: z.boolean().optional(),
+        forceRefresh: z.boolean().optional().describe('Bypass the short-lived AX snapshot cache.'),
       },
       'snapshot',
     ],

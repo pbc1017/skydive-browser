@@ -246,6 +246,8 @@ Use `stream_task` when each observation determines what to do next. Supply `task
 
 `tab_snapshot` supports `query`, a main-document CSS `selector` and `diff: true`. The first view is full; subsequent diffs mark `+` additions, `~` changes and `-` removals, or return `(no change)`. Streaming does this automatically. Reconnecting resets the baseline.
 
+`tab_snapshot` and `POST /tabs/:tabId/snapshot` return `cacheHit`. A matching view can reuse the last AX read for up to 2,500 ms while CDP observation is active. Actions and document, frame or accessibility changes invalidate it. Set `forceRefresh: true` for a fresh read, including when a page may have changed without a CDP event. Set `SKYDIVE_BROWSER_SNAPSHOT_CACHE_TTL_MS` on the daemon to adjust the limit (`0` disables caching). Hits do not extend it.
+
 `stream_task` captures a ruled image when a page has no interactive AX controls, once per document or URL. It crops to a canvas when present. Two missing, obstructed or unchanged `click`, `type`, `select` or `hover` attempts trigger a viewport image on the next turn. Identical images are suppressed per tab.
 
 Request `peek` for a viewport, ref or selector, or `peek_xy x y width height` for a closer crop. Both return JPEGs with viewport and clip geometry. Use the ruler labels directly as **viewport CSS pixels**, even on a scaled crop. Refresh after scrolling and peek again to verify visual changes.

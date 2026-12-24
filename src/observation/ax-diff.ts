@@ -2,6 +2,7 @@ import type { AxDiff, AxSnapshot } from '../types.ts'
 import { formatNode, header, hiddenLine } from './ax-snapshot.ts'
 
 export function diffSnapshots(previous: AxSnapshot, current: AxSnapshot): AxDiff {
+  if (previous === current) return { added: [], changed: [], removed: [], text: '(no change)' }
   if (previous.tabId !== current.tabId) throw new Error('Cannot diff different tabs')
   const before = new Map(previous.nodes.map(n => [n.ref, n]))
   const diff: AxDiff = { added: [], changed: [], removed: [], text: '' }
