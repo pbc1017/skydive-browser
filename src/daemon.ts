@@ -84,13 +84,19 @@ const run = agent.extend({
   approvalTokens: z.array(z.string()).optional(),
 })
 const dsl = run.extend({ ...output, dsl: z.string().min(1), requestId: id.optional() })
-const stream = run.extend({
-  async: z.boolean().default(false),
-  task: z.string().min(1),
-  provider: z.enum(providers).optional(),
-  model: id.optional(),
-  maxTurns: z.int().min(1).max(20).default(10),
-})
+const stream = run
+  .extend({
+    url: open.shape.url.optional(),
+    profile,
+    waitUntil: z.enum(navigationWaits).optional(),
+    closeOnDone: z.boolean().optional(),
+    async: z.boolean().default(false),
+    task: z.string().min(1),
+    provider: z.enum(providers).optional(),
+    model: id.optional(),
+    maxTurns: z.int().min(1).max(20).default(10),
+  })
+  .refine(input => (input.url ? !input.tabIds : !input.profile && !input.waitUntil && input.closeOnDone === undefined))
 
 class HttpError extends Error {
   readonly status: number
@@ -345,7 +351,12 @@ export function createDaemon(
     return true
   }
 
-  function tabOperations(agentId: string, signal: AbortSignal, reserve: (id: string) => void): TabOperations {
+  function tabOperations(
+    agentId: string,
+    signal: AbortSignal,
+    reserve: (id: string) => void,
+    initialWait?: (typeof navigationWaits)[number],
+  ): TabOperations {
     const adopted = new Set<string>()
     async function attach(tab: TabPage, url?: string) {
       const { tabId } = tab
@@ -357,12 +368,13 @@ export function createDaemon(
         const recovered = await ensureCommittedNavigation(
           tab,
           url,
-          'domcontentloaded',
+          initialWait ?? 'domcontentloaded',
           () => {
             signal.throwIfAborted()
             requireOwner(tabId, agentId)
           },
           () => failures(tabId),
+          initialWait && signal,
         )
         const state = await observation(tabId, tab)
         state.recovered = recovered
@@ -372,7 +384,8 @@ export function createDaemon(
         adopted.add(tabId)
         return state
       } catch (error) {
-        if (locks.release(tabId, agentId) && url) await adapter.closeTab(tabId).catch(() => {})
+        locks.release(tabId, agentId)
+        if (url && !tab.page.isClosed()) await adapter.closeTab(tabId).catch(() => {})
         if (error instanceof UncommittedNavigation) throw error
         throw new HttpError(502, 'Tab initialization failed')
       }
@@ -487,7 +500,8 @@ export function createDaemon(
         }
         if (requests.size >= 1024) throw new HttpError(429, 'Too many cached DSL requests')
       }
-      const ids = input.tabIds ?? locks.listByAgent(agentId).map(l => l.tabId)
+      const url = 'url' in input ? input.url : undefined
+      const ids = input.tabIds ?? (url ? [] : locks.listByAgent(agentId).map(l => l.tabId))
       if (new Set(ids).size !== ids.length) throw new HttpError(409, 'Select distinct leased tabs')
       const assertOwner = (id: string) => requireOwner(id, agentId)
       for (const id of ids) {
@@ -505,7 +519,7 @@ export function createDaemon(
           validate?.(cmd)
         }
       }
-      if (!slots) throw new HttpError(409, 'Select distinct leased tabs')
+      if (!slots && !url) throw new HttpError(409, 'Select distinct leased tabs')
       const runId = randomUUID()
       const record: StreamRun = {
         agentId,
@@ -515,7 +529,7 @@ export function createDaemon(
       }
       const background = 'async' in input && input.async
       const lifetime = AbortSignal.any([shutdown.signal, record.controller.signal, ...(background ? [] : [signal])])
-      const work = schedule(ids, async reserve => {
+      const execute = async (reserve: (id: string) => void) => {
         lifetime.throwIfAborted()
         ids.forEach(assertOwner)
         const env = 'dsl' in input ? undefined : localEnv()
@@ -598,6 +612,29 @@ export function createDaemon(
           runId,
           providerUsed: provider instanceof AutoSession ? provider.providerUsed : canonicalProvider(selected),
           fallbackReason: provider instanceof AutoSession ? provider.fallbackReason : undefined,
+        }
+      }
+      const work = schedule(ids, async reserve => {
+        if (!url || !('task' in input)) return execute(reserve)
+        lifetime.throwIfAborted()
+        const ops = tabOperations(agentId, lifetime, reserve, input.waitUntil ?? 'domcontentloaded')
+        const { tab } = await ops.open(input.profile, url)
+        const { tabId } = tab
+        ids.push(tabId)
+        let keep = false
+        try {
+          const result = await execute(reserve)
+          keep = input.closeOnDone === false && result.status === 'done'
+          return { ...result, tabId }
+        } finally {
+          // The scheduler still reserves this exact new target even after release-all.
+          if (!keep && (createdBy.has(tabId) || lifetime.aborted)) {
+            try {
+              if (!tab.page.isClosed()) await adapter.closeTab(tabId)
+            } finally {
+              locks.release(tabId, agentId)
+            }
+          }
         }
       })
       if ('dsl' in input) {

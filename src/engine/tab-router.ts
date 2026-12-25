@@ -379,7 +379,7 @@ export class TabRouter {
           extra.recovered = await ensureCommittedNavigation(
             state.tab,
             cmd.url,
-            'load',
+            'domcontentloaded',
             () => {
               signal?.throwIfAborted()
               this.stopped.signal.throwIfAborted()
@@ -387,6 +387,25 @@ export class TabRouter {
             },
             () => this.options.operations?.failures?.(tabId) ?? '',
             navigation,
+          )
+          // Allow a short burst of post-DOMContentLoaded rendering, bounded on busy pages.
+          await page.evaluate(
+            () =>
+              new Promise<void>(resolve => {
+                const observer = new MutationObserver(() => {
+                  clearTimeout(quiet)
+                  quiet = setTimeout(finish, 32)
+                })
+                let quiet = setTimeout(finish, 32)
+                const limit = setTimeout(finish, 120)
+                function finish() {
+                  observer.disconnect()
+                  clearTimeout(quiet)
+                  clearTimeout(limit)
+                  resolve()
+                }
+                observer.observe(document, { childList: true, subtree: true, characterData: true })
+              }),
           )
           break
         case 'wait':

@@ -334,6 +334,74 @@ test('REST: requestId coalesces in-flight retries, replays results, and is scope
   assert.deepEqual(actions, ['parent:2', 'parent:2', 'parent:2'])
 })
 
+test('URL stream isolates existing leases, forwards navigation options and closes by default', async t => {
+  const goto = t.mock.fn(async (_url: string, _options: unknown) => {})
+  const { post, request, locks, closed } = await dynamicFixture(t, ['done verified'], tab =>
+    Object.assign(tab.page, { goto }),
+  )
+  await post('/tabs/parent/claim')
+  const input = { task: 'read', profile: 'beta', url: 'https://example.org/', waitUntil: 'load' }
+  for (const body of [
+    { ...input, tabIds: ['parent'] },
+    { ...input, url: 'file:///invalid' },
+    { ...input, url: undefined },
+  ]) {
+    assert.equal((await request('/stream', body)).status, 400)
+  }
+  const result = await post('/stream', input)
+  assert.equal(result.summary, 'verified')
+  assert.equal(result.tabId, 'beta')
+  assert.equal(goto.mock.calls[0]?.arguments[0], input.url)
+  assert.equal((defined(goto.mock.calls[0]).arguments[1] as { waitUntil: string }).waitUntil, 'load')
+  assert.deepEqual(closed, ['beta'])
+  assert.deepEqual(
+    locks.listByAgent('a').map(l => l.tabId),
+    ['parent'],
+  )
+})
+
+test('URL stream keeps only a successful opt-out and cleans up navigation and provider errors', async t => {
+  for (const fail of ['navigation', 'provider', 'none']) {
+    const { request, locks, closed } = await dynamicFixture(
+      t,
+      ['done ok'],
+      tab => {
+        if (fail === 'navigation')
+          Object.assign(tab.page, {
+            goto: async () => {
+              throw new Error('navigation')
+            },
+          })
+      },
+      fail === 'provider'
+        ? () => {
+            throw new Error('provider')
+          }
+        : undefined,
+    )
+    const response = await request('/stream', { task: 'read', url: 'https://example.org/', closeOnDone: false })
+    assert.equal(response.ok, fail === 'none')
+    assert.deepEqual(closed, fail === 'none' ? [] : ['default'])
+    assert.equal(locks.listByAgent('a').length, fail === 'none' ? 1 : 0)
+  }
+})
+
+test('release-all during a URL stream closes its reserved target', async t => {
+  const started = Promise.withResolvers<void>()
+  const { post, locks, closed, base } = await dynamicFixture(t, [], undefined, () => {
+    started.resolve()
+    return new ScriptedLiveSession([[{ text: 'done late', delayMs: 5000 }]])
+  })
+  const { runId } = await post('/stream', { task: 'read', url: 'https://example.org/', async: true })
+  await started.promise
+  await post('/agents/a/release-all')
+  const signal = AbortSignal.timeout(3000)
+  while ((await (await fetch(`${base}/stream/${runId}`, { signal })).json()).status !== 'aborted')
+    await delay(2, undefined, { signal })
+  assert.deepEqual(closed, ['default'])
+  assert.deepEqual(locks.listByAgent('a'), [])
+})
+
 test('REST async stream: owner-only steer, status, abort and cancellation cleanup', async t => {
   const locks = new LockManager()
   const tab = fakeTab()

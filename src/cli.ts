@@ -4,16 +4,21 @@ import { request } from './client.ts'
 import { configuredProvider } from './config/env.ts'
 
 const usage =
-  'Usage: skydive-browser daemon|mcp|status|dsl|stream|bench|browser_profiles|tab_focus|tab_eval|wait_url [--agent id] [--tab id ...] [text]'
+  'Usage: skydive-browser daemon|mcp|status|dsl|stream|bench|browser_profiles|tab_focus|tab_eval|wait_url [--agent id] [--tab id ... | --url URL [--profile name] [--wait-until state] [--no-close-on-done]] [text]'
 const {
   positionals: [command, ...args],
   values,
 } = parseArgs({
   allowPositionals: true,
+  allowNegative: true,
   options: {
     help: { type: 'boolean', short: 'h' },
     agent: { type: 'string', default: process.env.SKYDIVE_BROWSER_AGENT_ID ?? 'cli' },
     tab: { type: 'string', multiple: true },
+    url: { type: 'string' },
+    profile: { type: 'string' },
+    'wait-until': { type: 'string' },
+    'close-on-done': { type: 'boolean' },
     provider: { type: 'string' },
     model: { type: 'string' },
     'allow-destructive': { type: 'boolean' },
@@ -75,6 +80,10 @@ switch (values.help ? 'help' : command) {
           ? { dsl: text, verbose: values.verbose }
           : {
               task: text,
+              url: values.url,
+              profile: values.profile,
+              waitUntil: values['wait-until'],
+              closeOnDone: values['close-on-done'],
               provider: values.provider ?? configuredProvider(),
               model: values.model,
               async: values.async,

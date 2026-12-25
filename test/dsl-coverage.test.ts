@@ -564,6 +564,7 @@ test('peek: full and cropped JPEG metadata stays in viewport CSS pixels after pa
     const clip = line === 'peek' ? { x: 0, y: 0, ...viewport } : { x: 10, y: 10, width: 40, height: 20 }
     assert.deepEqual(defined(compactResults([result], ['A'])[0]).value, { viewport, clip })
     assert.match(defined(result.imageCrop), /^data:image\/jpeg;base64,/)
+    assert.equal(screenshots.at(-1)?.quality, line === 'peek' ? 65 : 80)
     assert.deepEqual(screenshots.at(-1)?.clip, { ...clip, x: clip.x + 5, y: clip.y + 80, scale: 0.5 })
   }
 })
@@ -581,6 +582,7 @@ test('peek_xy clips before capture, uses page offsets and rejects undersized vis
   })
   assert.deepEqual(screenshots[0]?.clip, { x: 755, y: 660, width: 50, height: 20, scale: 1 })
   assert.equal(screenshots[0]?.captureBeyondViewport, true)
+  assert.equal(screenshots[0]?.quality, 90)
 })
 
 test('live peek and peek_xy stop the batch and send the matching coordinate header with the next image', async () => {

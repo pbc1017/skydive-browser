@@ -147,10 +147,14 @@ export async function startMcp() {
     ],
     [
       'stream_task',
-      'Stream DSL with auto (optional OpenCode fallback), openai, anthropic, gemini, openai-compatible, openai-realtime or opencode.',
+      'Stream DSL on leased tabs or supply url alone to open a temporary tab (default: domcontentloaded, close on completion).',
       {
         ...batch,
         task: z.string().min(1),
+        url: z.string().optional(),
+        profile,
+        waitUntil: z.enum(navigationWaits).optional(),
+        closeOnDone: z.boolean().optional(),
         provider: z.enum(providers).optional(),
         model: z.string().optional(),
         maxTurns: z.int().min(1).max(20).optional().describe('Turn limit (default: 10).'),

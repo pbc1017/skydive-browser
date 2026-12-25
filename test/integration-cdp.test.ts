@@ -37,7 +37,7 @@ test('CDP — local background fixtures only', async t => {
   assert.match(defined(port), /^\d+$/)
   assert.match(defined(path), /^\/devtools\/browser\//)
   process.env.SKYDIVE_BROWSER_CDP_URL = `ws://127.0.0.1:${port}${path}`
-  const env = await live()
+  const env = await live(undefined, () => new ScriptedLiveSession([['done verified']]))
   async function streamTab(t: TestContext, html: string) {
     const { tab, tabId, close } = await env.open('stream', '/rerender?manual')
     const watcher = new EpochWatcher(tabId)
@@ -54,6 +54,18 @@ test('CDP — local background fixtures only', async t => {
   try {
     await t.test('one cold and three warm opens', async () => {
       t.diagnostic(JSON.stringify(await openTimes(env)))
+    })
+    await t.test('HTTP: URL stream opens and closes a disposable target in one call', async () => {
+      const agentId = 'url-stream'
+      const result = await env.post<{ tabId: string; summary: string }>('/stream', {
+        agentId,
+        url: `${env.origin}/step1`,
+        task: 'Check this page',
+      })
+      assert.equal(result.summary, 'verified')
+      assert.ok(result.tabId)
+      await assert.rejects(env.post(`/tabs/${result.tabId}/snapshot`, { agentId }), { status: 409 })
+      assert.ok(!context.pages().some(page => page.url() === `${env.origin}/step1`))
     })
     await t.test('HTTP: cached snapshots skip frame walks and track both renderers', { timeout: 10000 }, async t => {
       const remote = (await serve(t, '<button>Remote</button>')).replace('127.0.0.1', 'localhost')

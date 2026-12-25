@@ -488,8 +488,11 @@ export class StreamOperator {
             if (!attachments.length && !signal.aborted) await live.pushObservation(prompt)
             for (const [index, attachment] of attachments.entries()) {
               if (signal.aborted) break
-              const { viewport, clip } = attachment.geometry
-              const header = `[PEEK ${alias(attachment.tabId)} viewport=${viewport.width}x${viewport.height} clip=${clip.x},${clip.y},${clip.width},${clip.height}]`
+              const { viewport, clip, imageScale } = attachment.geometry
+              const hint = imageScale
+                ? ` Scaled JPEG: use CSS ruler labels directly. Convert raw image pixels to CSS by multiplying both axes by ${(1 / imageScale).toFixed(5)}.`
+                : ''
+              const header = `[PEEK ${alias(attachment.tabId)} viewport=${viewport.width}x${viewport.height} clip=${clip.x},${clip.y},${clip.width},${clip.height}]${hint}`
               await live.pushObservation(`${index ? '' : `${prompt}\n`}${header}`, attachment.image)
               metrics.inputBytes += Buffer.byteLength(header) + (index ? 0 : 1)
             }

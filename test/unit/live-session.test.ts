@@ -147,9 +147,9 @@ for (const kind of ['openai', 'gemini'] as const) {
         if (method === 'Page.getLayoutMetrics')
           return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 2048, clientHeight: 768 } }
         if (method === 'Page.captureScreenshot') {
-          assert.equal(params.clip.scale, 0.3125)
+          assert.equal(params.clip.scale, 960 / 2048 / 2)
           assert.equal(params.format, 'jpeg')
-          assert.equal(params.quality, 80)
+          assert.equal(params.quality, 65)
           return { data: '/9j/fixture' }
         }
         return original(method as 'Page.enable')
@@ -161,6 +161,7 @@ for (const kind of ['openai', 'gemini'] as const) {
       assert.doesNotMatch(JSON.stringify(result), /fixture/)
       const payloads = mock.received.filter(m => JSON.stringify(m).includes('/9j/fixture'))
       assert.equal(payloads.length, 1)
+      assert.match(JSON.stringify(payloads), /clip=0,0,2048,768.*multiplying both axes by 2\.13333/)
       if (kind === 'openai') {
         assert.deepEqual(mock.received[0]?.session?.modalities, ['text'])
         assert.deepEqual(payloads[0]?.item?.content[1], {

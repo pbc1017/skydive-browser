@@ -130,7 +130,8 @@ export async function captureFrame(tab: TabPage, { selector, ref, target, rect }
   }
   if (width <= 0 || height <= 0) throw new InvalidPeekTarget()
   const clip = { x, y, width, height }
-  const scale = Math.min(rect ? 2 : 1, 1280 / Math.max(width, height))
+  const overview = !rect && !target && !ref && !selector
+  const scale = Math.min(rect ? 2 : 1, (overview ? 960 : 1280) / Math.max(width, height))
   const step = rect && Math.max(width, height) <= 500 ? 50 : 100
   const id = `skydive-grid-${randomUUID()}`
   try {
@@ -138,7 +139,7 @@ export async function captureFrame(tab: TabPage, { selector, ref, target, rect }
     // CDP screenshots use page offsets; rulers and mouse events use viewport CSS pixels.
     const { data } = await session.send('Page.captureScreenshot', {
       format: 'jpeg',
-      quality: rect ? 90 : 80,
+      quality: overview ? 65 : rect ? 90 : 80,
       captureBeyondViewport: true,
       clip: { x: viewport.pageX + x, y: viewport.pageY + y, width, height, scale: scale / dpr },
     })
@@ -147,6 +148,7 @@ export async function captureFrame(tab: TabPage, { selector, ref, target, rect }
       geometry: {
         viewport: { width: viewport.clientWidth, height: viewport.clientHeight },
         clip,
+        ...(overview && scale < 1 && { imageScale: scale }),
       },
     }
   } finally {

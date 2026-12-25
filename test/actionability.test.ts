@@ -50,6 +50,34 @@ async function fixture(t: TestContext, html: string, origin?: string, tabId = 't
   return { page, run, ref, nodes, state }
 }
 
+test('goto observes post-DOMContentLoaded updates while an image still blocks load', async t => {
+  const { page, run } = await fixture(t, '<main>Start</main>')
+  const release = Promise.withResolvers<void>()
+  await page.route('https://example.org/**', async route => {
+    if (route.request().resourceType() === 'image') {
+      await release.promise
+      return route.abort()
+    }
+    await route.fulfill({
+      contentType: 'text/html',
+      body: `<img src="/slow"><main></main>
+      <script>addEventListener('DOMContentLoaded', () => setTimeout(() => document.querySelector('main').textContent='Ready', 10))</script>`,
+    })
+  })
+  const timer = setTimeout(release.resolve, 3000)
+  try {
+    assert.equal((await run('goto https://example.org/')).code, undefined)
+    assert.deepEqual(await page.evaluate(() => [document.readyState, document.querySelector('main')?.textContent]), [
+      'interactive',
+      'Ready',
+    ])
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await page.waitForLoadState()
+  }
+})
+
 test('Chromium: wait_url observes a committed navigation and hides URL details on timeout', async t => {
   const origin = await serve(t, '<main>Ready</main>')
   const { page, run } = await fixture(t, '<main>Start</main>', origin)
@@ -448,6 +476,50 @@ test('trusted clicks reach the signed shadow node and associated labels of clipp
   assert.ok(await page.locator('#list').evaluate(el => el.scrollTop > 0))
 })
 
+test('scaled overview maps the decoded circle center to the exact CSS click point', async t => {
+  const { page, run } = await fixture(
+    t,
+    `<button style="position:fixed;left:810px;top:410px;width:60px;height:60px;border:0;border-radius:50%;background:red"
+    onclick="this.textContent=event.clientX+','+event.clientY"></button>`,
+  )
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const result = await run('peek')
+  const clip = { x: 0, y: 0, width: 1280, height: 800 }
+  assert.deepEqual(result.value, { viewport: page.viewportSize(), clip, imageScale: 0.75 })
+  const center = await page.evaluate(
+    async ({ image, clip }) => {
+      const img = new Image()
+      img.src = image
+      await img.decode()
+      const { width, height } = img
+      const ctx = new OffscreenCanvas(width, height).getContext('2d')
+      if (!ctx) throw new Error('Missing canvas context')
+      ctx.drawImage(img, 0, 0)
+      const data = ctx.getImageData(0, 0, width, height).data
+      let x = 0,
+        y = 0,
+        count = 0
+      for (let i = 0; i < width * height; i++) {
+        if (Number(data[4 * i]) > 200 && Number(data[4 * i + 1]) < 60) {
+          x += (i % width) + 0.5
+          y += Math.floor(i / width) + 0.5
+          count++
+        }
+      }
+      return {
+        width,
+        height,
+        x: Math.round(((x / count) * clip.width) / width),
+        y: Math.round(((y / count) * clip.height) / height),
+      }
+    },
+    { image: defined(result.imageCrop), clip },
+  )
+  assert.deepEqual(center, { width: 960, height: 600, x: 840, y: 440 })
+  assert.equal((await run(`click_xy ${center.x} ${center.y}`)).code, undefined)
+  assert.equal(await page.locator('button').textContent(), '840,440')
+})
+
 test('peek rulers align to viewport CSS pixels after scrolling and leave no DOM or epoch changes', async t => {
   const { page, state, run } = await fixture(
     t,
@@ -462,7 +534,7 @@ test('peek rulers align to viewport CSS pixels after scrolling and leave no DOM 
   assert.deepEqual(await page.evaluate(() => [devicePixelRatio, scrollY]), [2, 735])
   const original = await page.content()
   for (const [command, x, y, scale] of [
-    ['peek', 0, 0, 1],
+    ['peek', 0, 0, 0.75],
     ['peek_xy 137 83 240 190', 137, 83, 2],
   ] as const) {
     const result = await run(command)
@@ -478,7 +550,12 @@ test('peek rulers align to viewport CSS pixels after scrolling and leave no DOM 
         if (!ctx) throw new Error('Missing canvas context')
         ctx.drawImage(img, 0, 0)
         const ink = (left: number, top: number, w = 1, h = 1) => {
-          const data = ctx.getImageData((left - x) * scale, (top - y) * scale, w * scale, h * scale).data
+          const data = ctx.getImageData(
+            (left - x) * scale,
+            (top - y) * scale,
+            Math.ceil(w * scale),
+            Math.ceil(h * scale),
+          ).data
           return data.filter((v, i) => i % 4 === 0 && v < 210).length
         }
         return {
@@ -522,7 +599,9 @@ async function assertRuledViewport(page: TabPage['page'], observation: { image?:
     const ctx = document.createElement('canvas').getContext('2d')
     if (!ctx) throw new Error('Missing canvas context')
     ctx.drawImage(img, 0, 0)
-    return [200, 230].map(x => ctx.getImageData(x, 130, 1, 1).data[0])
+    return [200, 230].map(
+      x => ctx.getImageData((x * img.width) / innerWidth, (130 * img.height) / innerHeight, 1, 1).data[0],
+    )
   }, defined(observation.image))
   assert.ok(defined(grid[0]) < 210 && defined(grid[1]) > 240)
   assert.equal(await page.locator('[id^=skydive-grid-]').count(), 0)

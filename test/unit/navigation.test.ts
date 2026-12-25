@@ -142,7 +142,7 @@ test('tab_open, dynamic open and goto recover a blank main frame exactly once', 
     assert.deepEqual(calls[1], [
       navigationUrl,
       {
-        waitUntil: op === 'tab_open' ? 'commit' : op === 'goto' ? 'load' : 'domcontentloaded',
+        waitUntil: op === 'tab_open' ? 'commit' : 'domcontentloaded',
         timeout: 8000,
         ...(op === 'goto' && { signal: defined(parent.events).navigationSignal }),
       },
