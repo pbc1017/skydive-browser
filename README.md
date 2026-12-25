@@ -25,7 +25,7 @@ Local daemon ── tab leases ──┬─ run_dsl     → supplied actions ─
 - **Accessibility diffs first.** The model gets an accessibility (AX) snapshot, then only changes. Small edits can cost far fewer input tokens than continuous video. IDs, table cells and logs exposed as AX text bypass OCR entirely, eliminating OCR transcription errors on that path. Coverage depends on what the page exposes.
 - **Pixels on demand.** For canvas, WebGL and other non-AX controls, inspect a screenshot with CSS-pixel rulers, then click, drag, scroll or type. A sparse or stalled AX view triggers automatic visual fallback.
 - **Parallel background tabs.** Agents lease tabs and dispatch input through CDP. They can work simultaneously without moving your mouse or switching focus to a single foreground screen.
-- **Provider choice.** The default model path uses standard text streaming over server-sent events (SSE) at `/v1/responses`. OpenCode, OpenAI Realtime and Gemini Live feed the same action parser.
+- **Provider choice.** OpenAI Responses uses a persistent WebSocket with SSE fallback. OpenCode, OpenAI Realtime and Gemini Live feed the same action parser.
 - **Privacy by default.** The broker attaches to selected tabs. AX snapshots automatically exclude password fields and their protected descendants. Screenshots and page scripts need separate care.
 
 ## Comparison with Existing Browser Automation Approaches
@@ -98,10 +98,10 @@ The default endpoint is `http://127.0.0.1:9222`. Override `SKYDIVE_BROWSER_CDP_U
 
 ### 2. Install as a Plugin
 
-Both plugins include the [skill](skills/skydive-browser/SKILL.md). The plugins and standalone MCP examples use `npx` to install the server from a pinned GitHub release tag (`#v0.1.1`). To check out the same release locally:
+Both plugins include the [skill](skills/skydive-browser/SKILL.md). The plugins and standalone MCP examples use `npx` to install the server from a pinned GitHub release tag (`#v0.1.2`). To check out the same release locally:
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/pbc1017/skydive-browser.git
+git clone --branch v0.1.2 --depth 1 https://github.com/pbc1017/skydive-browser.git
 ```
 
 | Client      | Run from the parent directory                                    |
@@ -117,13 +117,13 @@ Skip this step if you loaded a plugin. For a standalone stdio server, run the li
 
 ```sh
 # Antigravity
-agy mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.1 skydive-browser-mcp
+agy mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.2 skydive-browser-mcp
 # Claude Code
-claude mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.1 skydive-browser-mcp
+claude mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.2 skydive-browser-mcp
 # OpenCode
-opencode mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.1 skydive-browser-mcp
+opencode mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.2 skydive-browser-mcp
 # Codex
-codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.1 skydive-browser-mcp
+codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.2 skydive-browser-mcp
 ```
 
 **Cursor:** merge this into `.cursor/mcp.json` in your project. The same entry works in Antigravity's `mcp_config.json` and Claude Code's `.mcp.json`.
@@ -133,7 +133,7 @@ codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc101
   "mcpServers": {
     "skydive-browser": {
       "command": "npx",
-      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser#v0.1.1", "skydive-browser-mcp"]
+      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser#v0.1.2", "skydive-browser-mcp"]
     }
   }
 }
@@ -157,7 +157,7 @@ codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc101
 Build the CLI from a checkout and start the daemon if MCP hasn't already started it:
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/pbc1017/skydive-browser.git
+git clone --branch v0.1.2 --depth 1 https://github.com/pbc1017/skydive-browser.git
 cd skydive-browser
 npm ci
 node dist/cli.js daemon
@@ -181,6 +181,8 @@ In PowerShell:
 ```
 
 To explore with a [provider](#providers), leave the tab open and run `node dist/cli.js stream --agent demo 'Summarize the links on this page'`. For a `skydive-browser` command on your `PATH`, run `npm install -g .` from the built checkout and keep that directory in place.
+
+For sign-in flows, the CLI also supports `browser_profiles`, `tab_focus`, `tab_eval 'document.title'` and `wait_url /callback 5000`. Pass `--agent ID --tab TARGET_ID` for the three tab commands.
 
 ## Multi-Agent Leases
 
@@ -230,6 +232,7 @@ Use `stream_task` when each observation determines what to do next. Supply `task
 | Downloads         | `t1 wait_download` · `t1 wait_download 5000`                                                                        |
 | Visual inspection | `t1 peek` · `t1 peek e2` · `t1 peek #chart` · `t1 peek_xy 100 200 300 150`                                          |
 | Coordinates       | `t1 click_xy 120 245 double` · `t1 hover_xy 120 245` · `t1 drag_xy 10 20 100 200` · `t1 scroll_xy 120 245 down 500` |
+| Double-click      | `t1 dblclick_xy 120 245` is shorthand for `t1 click_xy 120 245 double`                                              |
 | Focused input     | `t1 click_xy 120 245` followed by `t1 type_text "hello"`                                                            |
 | JavaScript        | `t1 eval document.title` · `t1 eval await Promise.resolve(document.title)`                                          |
 | Cleanup           | `t1 close` (only tabs created by this agent)                                                                        |
@@ -267,12 +270,18 @@ Direct DSL runs require no provider. For streaming, set `SKYDIVE_BROWSER_PROVIDE
 
 | Provider                                | Transport and default                     | Configuration                                                                                                       |
 | --------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `openai`, `openai-responses`, `terra`   | `/v1/responses` text SSE, `gpt-6.1-terra` | `OPENAI_API_KEY`, `OPENAI_RESPONSES_MODEL`, `OPENAI_BASE_URL`                                                       |
+| `openai`, `openai-responses`, `terra`   | `/v1/responses` WS → SSE, `gpt-6.1-terra` | `OPENAI_API_KEY`, `OPENAI_RESPONSES_MODEL`, `OPENAI_BASE_URL`, `SKYDIVE_TRANSPORT`                                  |
 | `anthropic`, `claude`                   | Messages SSE, `claude-haiku-4-5`          | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`)                  |
 | `openai-compatible`, `chat-completions` | Chat Completions SSE, `gpt-4o-mini`       | `OPENAI_COMPATIBLE_BASE_URL` (required), `OPENAI_COMPATIBLE_API_KEY`, `OPENAI_COMPATIBLE_MODEL`                     |
 | `opencode`                              | OpenCode Serve, `openai/gpt-6.1-terra`    | `SKYDIVE_BROWSER_OPENCODE_MODEL` (`provider/model`, also used for fallback), `opencode` on `PATH` or `OPENCODE_BIN` |
 | `openai-realtime`                       | WebSocket, `gpt-realtime-2.1-mini`        | `OPENAI_API_KEY`, `OPENAI_REALTIME_MODEL`                                                                           |
 | `gemini`                                | Gemini Live                               | `GEMINI_API_KEY`                                                                                                    |
+
+With `SKYDIVE_TRANSPORT=auto` (default) or `ws`, the daemon preconnects one socket to the official OpenAI endpoint. Each task takes a fresh socket and starts its replacement. Unused sockets close after 50 seconds. By default the first request includes the DSL rules and initial AX together. Set `SKYDIVE_WS_WARMUP=1` to send the rules earlier in a separate `generate: false` request, which can increase input token usage.
+
+Official OpenAI Responses requests (WS and SSE) try `SKYDIVE_SERVICE_TIER=priority` by default. **Priority can cost more.** Use `none` or `default` to omit the field, `auto` for the project setting, or `flex` for flexible processing. Custom endpoints omit it unless explicitly configured. If a tiered request is rejected with a bad request or tier error before output, the process retries once and omits the field from subsequent requests.
+
+The socket chains `store: false` responses and sends AX changes and results. Sparse AX, canvases and large embedded or SVG panels get an initial ruled JPEG. Coordinate actions trigger visual verification after the batch; identical frames are suppressed. Interruptions drop queued commands and steer the current response; unavailable steering starts a fresh socket. Upgrade failure, expiry or lost context resumes over SSE with full AX and no socket ID. Custom base URLs and `sse` use SSE directly.
 
 The daemon reads `.config/skydive-browser/env` under your home directory or the file at `SKYDIVE_BROWSER_ENV_FILE`. Process environment values take precedence. On macOS or Linux with Bash, run `scripts/save-key.sh ANTHROPIC_API_KEY` from a checkout for a hidden prompt. It also accepts `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENAI_COMPATIBLE_API_KEY`. `--clipboard` reads and clears the clipboard using macOS clipboard tools, Wayland's `wl-clipboard`, `xclip` or `xsel`. On Windows, set environment variables or edit the env file directly and restrict its permissions to your account.
 
@@ -319,5 +328,7 @@ See [AGENTS.md](AGENTS.md) for architecture, safety invariants and how to add a 
 | `node .github/smoke.mjs`                            | Source and built CLI, daemon and MCP entrypoints                      |
 
 `npm test` runs both fast and browser tests. `npm run bench:models` and `npm run bench:realtime` use live providers and may incur charges. Set `OPENCODE_BENCH_MODELS` to a comma-separated list of OpenCode model IDs for `bench:models`.
+
+`node bench/compare-transports.ts 8` runs eight paid trials per route in disposable Chromium. It compares Responses SSE, WS and WS with warmup on the same model, plus text-only Realtime on its own model. It reports pass counts and nearest-rank p50/p95 for successful runs: time from task start to first text, first action and completion, plus cached and uncached input tokens including warmup. No transport fallback is used during measurement.
 
 [MIT License](LICENSE)

@@ -92,6 +92,30 @@ test('Responses: fragmented UTF-8 SSE, inline vision, completed turn IDs, usage 
   }
 })
 
+test('Responses SSE: default priority, overrides and a single untiered retry across sessions', async t => {
+  const requests: { service_tier?: string; input: unknown }[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)))
+    if (requests.length === 6) return new Response('unsupported', { status: 400 })
+    return new Response(delta('done ok') + complete('r1'))
+  })
+  for (const tier of [undefined, 'none', 'default', 'auto', 'flex', 'priority', 'priority']) {
+    const live = liveProvider('openai', undefined, undefined, {
+      OPENAI_API_KEY: 'fixture',
+      SKYDIVE_TRANSPORT: 'sse',
+      SKYDIVE_SERVICE_TIER: tier,
+    })
+    await live.pushObservation('verify')
+    assert.equal((await collect(live))[0]?.text, 'done ok')
+    await live.close()
+  }
+  assert.deepEqual(
+    requests.map(r => r.service_tier),
+    ['priority', undefined, undefined, 'auto', 'flex', 'priority', undefined, undefined],
+  )
+  assert.deepEqual(requests[5]?.input, requests[6]?.input)
+})
+
 test('Responses: interrupt aborts fetch, drops pending text and excludes cancelled IDs from the next turn', async t => {
   const requests: ResponsesRequest[] = []
   const signals: AbortSignal[] = []

@@ -17,7 +17,7 @@ import {
 import type { LiveSession } from './live-session.ts'
 import { AutoSession, ProviderInterrupted, type StreamingProvider } from './providers.ts'
 import { type Observation, observe, type Result, type RouterOptions, TabRouter } from './tab-router.ts'
-import { captureFrame, imageHash } from './visual-peek.ts'
+import { captureFrame, hasVisualPanel, imageHash } from './visual-peek.ts'
 
 export interface RunOptions extends RouterOptions {
   runId?: string
@@ -204,12 +204,13 @@ export class StreamOperator {
     const stop = () => {
       for (const id of listeners.keys()) detach(id)
       this.interrupt?.()
-      if (live && !this.interrupt) void live.close().catch(() => {})
+      if (live && (!this.interrupt || live.supportsSteer || live.prepare)) void live.close().catch(() => {})
     }
     signal.addEventListener('abort', stop, { once: true })
     try {
       signal.throwIfAborted()
-      await live?.connect()
+      if (live?.prepare) live.prepare()
+      else await live?.connect()
       signal.throwIfAborted()
       await Promise.all([...this.tabs.values()].map(listen))
       const result = await this.execute(
@@ -245,6 +246,7 @@ export class StreamOperator {
   ) {
     const alias = (id: string) => `t${opts.ids.indexOf(id) + 1}`
     const metrics = {
+      ttftMs: null as number | null,
       ttfmMs: null as number | null,
       totalMs: 0,
       turns: 0,
@@ -258,7 +260,6 @@ export class StreamOperator {
       streamEndMs: 0,
       chunks: 0,
       steers: 0,
-      live: live?.stats,
       cliTokens: 'tokens' in this.provider ? this.provider.tokens : undefined,
       turnGapsMs: [] as number[],
       responseStartMs: [] as number[],
@@ -272,6 +273,7 @@ export class StreamOperator {
     // tab is redundant; an identical image on another tab still needs a label.
     const sentImages = new Map<string, string>()
     const visualPages = new Map<string, string>()
+    const verifyPixels = new Set<string>()
     const resetViews = () => {
       for (const view of views.values()) view.reset()
     }
@@ -347,7 +349,8 @@ export class StreamOperator {
       let done: string | undefined
       let invalidDsl = false
       const replan = (id: string) => {
-        router.drop(id)
+        if (live?.supportsSteer) router.dropAll()
+        else router.drop(id)
         if (!controller.signal.aborted) {
           metrics.replanAborts++
           controller.abort()
@@ -377,6 +380,7 @@ export class StreamOperator {
         for (const [id, page] of stagedPages) visualPages.set(id, page)
         for (const id of stagedFallbacks) loops.clearStalls(id)
         for (const [id, hash] of stagedHashes) sentImages.set(id, hash)
+        verifyPixels.clear()
         crop = undefined
       }
       try {
@@ -396,18 +400,17 @@ export class StreamOperator {
               })
               opts.assertOwner(id)
               const previous = viewState.latest
-              if (
-                previous &&
-                (previous.documentId !== current.documentId ||
-                  previous.url !== current.url ||
-                  previous.epoch !== current.epoch)
-              )
-                loops.clearStalls(id)
+              const first = !previous || previous.documentId !== current.documentId || previous.url !== current.url
+              if (previous && (first || previous.epoch !== current.epoch)) loops.clearStalls(id)
               const text = viewState.stage(current)
               const page = JSON.stringify([current.documentId, current.url])
               const stalled = loops.stalled(id)
-              const empty = !current.interactive && visualPages.get(id) !== page
-              if (live && (empty || stalled)) {
+              const visual =
+                live &&
+                visualPages.get(id) !== page &&
+                (current.hasCanvasOrEmptyInteractive || (first && (await hasVisualPanel(state.tab).catch(() => false))))
+              const hasPeek = crop?.tabId === id && crop.epoch === current.epoch
+              if (live && (visual || stalled || verifyPixels.has(id)) && !hasPeek) {
                 const target =
                   !stalled && current.hasCanvas
                     ? current.canvasId
@@ -417,7 +420,7 @@ export class StreamOperator {
                 const frame = await captureFrame(state.tab, target).catch(() => undefined)
                 opts.assertOwner(id)
                 if (frame) {
-                  if (empty) stagedPages.set(id, page)
+                  if (visual) stagedPages.set(id, page)
                   if (stalled) stagedFallbacks.add(id)
                   const hash = imageHash(frame.image)
                   peekHashes.set(id, hash)
@@ -444,6 +447,7 @@ export class StreamOperator {
                 .join('\n')
             }),
           )
+          if (live?.prepare) await live.connect()
           for (const [id, { watcher }] of watched) {
             watcher.on('epoch', watch)
             if (watcher.epoch !== views.get(id)?.latest?.epoch) replan(id)
@@ -451,7 +455,7 @@ export class StreamOperator {
           steering.push(...this.pending.splice(0))
           // A steer can arrive while the run is queued or connecting. In
           // that case initialize the conversation before pushing the override.
-          const prefix = live?.usesMessageHistory ? '' : `${systemInstruction}\n`
+          const prefix = live?.usesMessageHistory || live?.supportsSteer ? '' : `${systemInstruction}\n`
           const initial = !live || !initialized ? `${prefix}Task: ${goal}` : ''
           const separateInitial = live && !initialized && steering.length > 0
           prompt = [
@@ -491,7 +495,7 @@ export class StreamOperator {
             }
           }
           if (signal.aborted) {
-            resetDelivery()
+            if (!live?.supportsSteer) resetDelivery()
             this.pending.unshift(...steering)
             if (!cancellation) await live?.cancel()
             // No response was requested; preserve the turn budget for a steer.
@@ -508,6 +512,7 @@ export class StreamOperator {
         const consume = async (lines: Iterable<Instruction>, commandId: string) => {
           if (peeking || blockedOpen) return
           for (const line of lines) {
+            if (signal.aborted) break
             const key = JSON.stringify([runId, turnId, commandId, lineIndex++])
             if (executed.has(key)) continue
             executed.add(key)
@@ -551,10 +556,10 @@ export class StreamOperator {
             if (!guard.accept(chunk)) continue
             if (chunk.text || chunk.finishReason !== 'failed') sending = false
             if (chunk.finishReason) finishReason = chunk.finishReason
-            if (chunk.text || finishReason === 'completed' || finishReason === 'length') confirmDelivery()
             if (!chunk.text) continue
             if (!received++) {
               const now = performance.now()
+              metrics.ttftMs ??= now - start
               metrics.responseStartMs.push(now - requested)
               if (metrics.streamEndMs) metrics.turnGapsMs.push(now - start - metrics.streamEndMs)
             }
@@ -567,17 +572,18 @@ export class StreamOperator {
             if (lines) await consume(lines, lastId)
           }
           if (!signal.aborted && finishReason === 'completed' && !guard.hasGap) {
+            confirmDelivery()
             await consume(parser.finish(), lastId)
           } else {
             parser.discardPending()
             done = undefined
-            if (finishReason !== 'length') resetDelivery()
+            if (!live?.supportsSteer || !signal.aborted) resetDelivery()
           }
         } catch (error) {
-          resetViews()
           if (!controller.signal.aborted) {
+            resetViews()
             router.dropAll()
-            if (error instanceof ProviderInterrupted && confirmed) interrupted = error
+            if (error instanceof ProviderInterrupted && received) interrupted = error
             else if (direct || !(error instanceof SyntaxError) || sending) throw error
             else {
               metrics.invalidDslTurns++
@@ -611,7 +617,6 @@ export class StreamOperator {
           await live.cancel()
           await live.connect()
         }
-        metrics.live = live.stats
         turn--
         metrics.turns--
         continue
@@ -624,12 +629,15 @@ export class StreamOperator {
       for (const id of this.tabs.keys()) opts.assertOwner(id)
       if (live && !direct)
         for (const r of batch) {
+          // dblclick_xy is normalized to click_xy. Verify once per tab after the batch.
+          if (!r.code && ['click_xy', 'hover_xy', 'drag_xy'].includes(r.action)) verifyPixels.add(r.tabId)
           if (r.imageCrop && !controller.signal.aborted) {
             crop = { tabId: r.tabId, epoch: r.epoch, image: r.imageCrop, geometry: r.value as Crop['geometry'] }
           }
           delete r.imageCrop
         }
       results.push(...batch)
+      if (!confirmed) this.pending.unshift(...steering)
       metrics.commandsExecuted += router.metrics.commandsExecuted
       metrics.staleDrops += router.metrics.staleDrops
       resuming = false
@@ -637,7 +645,6 @@ export class StreamOperator {
       if (interrupted && live?.reconnect) {
         resetDelivery()
         await live.reconnect(interrupted.cause)
-        metrics.live = live.stats
         loops.emptyTurns = 0
         resume()
         turn--
@@ -688,6 +695,6 @@ export class StreamOperator {
     }
     metrics.totalMs = performance.now() - start
     metrics.estimatedTokens = Math.ceil((metrics.inputBytes + metrics.outputBytes) / 4)
-    return { status, summary, results, metrics, finishReason }
+    return { status, summary, results, metrics: { ...metrics, live: live?.stats }, finishReason }
   }
 }

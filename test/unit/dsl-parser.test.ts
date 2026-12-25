@@ -27,7 +27,10 @@ test('LineParser: incomplete fragments, escaped strings, CRLF, aliases, terminal
     'click e1',
   ]
   for (const command of commands) assert.equal(parseLine(`t1 ${command}`).action, command.split(' ')[0])
+  assert.deepEqual(parseLine('t1@v2 dblclick_xy 1 2'), parseLine('t1@v2 click_xy 1 2 double'))
   for (const line of [
+    't1 dblclick_xy 1 2 right',
+    't1 dblclick_xy -1 2',
     't1 click',
     't1@v0 snapshot',
     't1 type e2 abc',

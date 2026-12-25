@@ -15,6 +15,7 @@ import {
   LiveError,
   liveProvider,
   openAICompatibleConfigured,
+  ResponsesWsPool,
   ScriptedStreamProvider,
   type StreamingProvider,
 } from './engine/providers.ts'
@@ -205,6 +206,7 @@ export function createDaemon(
   const streams = new Map<string, StreamRun>()
   const requests = new Map<string, { digest: string; work: Promise<unknown> }>()
   const shutdown = new AbortController()
+  const pool = process.env.NODE_TEST_CONTEXT ? undefined : new ResponsesWsPool()
   const diagnostics = new Map<string, ReturnType<typeof collectDiagnostics>>()
   const checkingClose = new Map<string, symbol>()
   const retired = new Map<string, { registry: RefRegistry; epoch: number }>()
@@ -516,6 +518,13 @@ export function createDaemon(
       const work = schedule(ids, async reserve => {
         lifetime.throwIfAborted()
         ids.forEach(assertOwner)
+        const env = 'dsl' in input ? undefined : localEnv()
+        const selected = ('provider' in input && input.provider) || configuredProvider(env) || 'auto'
+        const provider =
+          'dsl' in input
+            ? new ScriptedStreamProvider([input.dsl])
+            : makeLive(selected, input.model, openCode, env, pool)
+        if ('prepare' in provider) provider.prepare?.()
         const states = await Promise.allSettled(
           ids.map(
             async id =>
@@ -528,21 +537,22 @@ export function createDaemon(
               ] as const,
           ),
         )
-        const tabs = new Map(
-          states.map(state => {
+        const tabs = new Map<string, Observation>()
+        try {
+          lifetime.throwIfAborted()
+          ids.forEach(assertOwner)
+          for (const state of states) {
             if (state.status === 'rejected') throw state.reason
-            return state.value
-          }),
-        )
-        lifetime.throwIfAborted()
-        ids.forEach(assertOwner)
-        for (const [id, state] of tabs) if (observations.get(id) !== state) throw new Error('CDP disconnected')
+            const [id, observation] = state.value
+            if (observations.get(id) !== observation) throw new Error('CDP disconnected')
+            tabs.set(id, observation)
+          }
+        } catch (error) {
+          if ('close' in provider) await provider.close()
+          throw error
+        }
         const current = connection
         const actionSignal = AbortSignal.any([lifetime, current.signal])
-        const env = 'dsl' in input ? undefined : localEnv()
-        const selected = ('provider' in input && input.provider) || configuredProvider(env) || 'auto'
-        const provider =
-          'dsl' in input ? new ScriptedStreamProvider([input.dsl]) : makeLive(selected, input.model, openCode, env)
         const operator = new StreamOperator(tabs, provider)
         record.operator = operator
         record.state.status = 'running'
@@ -840,10 +850,16 @@ export function createDaemon(
       res.writeHead(status).end(JSON.stringify(action ? { ok: false, error: safeText(message) } : { error: message }))
     }
   })
+  server.once('listening', () => {
+    const env = localEnv()
+    const provider = canonicalProvider(configuredProvider(env) ?? 'auto')
+    if (provider === 'auto' || provider === 'openai-responses') pool?.start(env)
+  })
   return {
     server,
     async stop() {
       shutdown.abort()
+      await pool?.stop()
       await new Promise<void>(resolve => server.close(() => resolve()))
       await Promise.allSettled([...streams.values()].map(run => run.work))
       streams.clear()

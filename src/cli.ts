@@ -3,7 +3,8 @@ import { parseArgs } from 'node:util'
 import { request } from './client.ts'
 import { configuredProvider } from './config/env.ts'
 
-const usage = 'Usage: skydive-browser daemon|mcp|status|dsl|stream|bench [--agent id] [--tab id ...] [text]'
+const usage =
+  'Usage: skydive-browser daemon|mcp|status|dsl|stream|bench|browser_profiles|tab_focus|tab_eval|wait_url [--agent id] [--tab id ...] [text]'
 const {
   positionals: [command, ...args],
   values,
@@ -33,6 +34,27 @@ switch (values.help ? 'help' : command) {
   case 'status':
     console.log(await request('/health'))
     break
+  case 'browser_profiles':
+    console.log(await request('/profiles'))
+    break
+  case 'tab_focus':
+  case 'tab_eval':
+  case 'wait_url': {
+    const [tab] = values.tab ?? []
+    if (!tab || values.tab?.length !== 1) throw new Error('Supply one leased --tab')
+    const agentId = values.agent
+    if (command === 'wait_url') {
+      const [pattern, timeout = '10000'] = args
+      if (!pattern || args.length > 2 || !/^\d+$/.test(timeout)) throw new Error('Expected pattern [timeoutMs]')
+      const dsl = `t1 wait_url ${JSON.stringify(pattern)} ${timeout}`
+      console.log(await request('/dsl', { agentId, tabIds: [tab], dsl }))
+    } else {
+      const op = command === 'tab_focus' ? 'focus' : 'eval'
+      const expression = op === 'eval' ? args.join(' ') : undefined
+      console.log(await request(`/tabs/${encodeURIComponent(tab)}/${op}`, { agentId, expression }))
+    }
+    break
+  }
   case 'bench':
     await import('./bench.ts')
     break

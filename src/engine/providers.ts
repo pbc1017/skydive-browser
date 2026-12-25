@@ -7,9 +7,11 @@ import type { providers } from '../config/env.ts'
 import { AnthropicLiveSession } from './anthropic-session.ts'
 import { type FinishReason, finishReason, type StreamChunk } from './dsl-parser.ts'
 import {
+  DEFAULT_RESPONSES_MODEL,
   GeminiLiveSession,
   LiveError,
   type LiveSession,
+  type LiveStats,
   OpenAIRealtimeLiveSession,
   OpenAIResponsesLiveSession,
   OpenCodeServeLiveSession,
@@ -17,6 +19,7 @@ import {
 } from './live-session.ts'
 import { compatibleConfig, OpenAICompatibleLiveSession } from './openai-compatible-session.ts'
 import type { OpenCodeServer } from './opencode-server.ts'
+import { ResponsesWsSession, SteerUnavailable, type WsOptions } from './responses-ws-session.ts'
 
 export * from './live-session.ts'
 export { openAICompatibleConfigured } from './openai-compatible-session.ts'
@@ -54,28 +57,107 @@ function hasOpenCode(env: NodeJS.ProcessEnv) {
   })
 }
 
+function wsOptions(env: NodeJS.ProcessEnv, model?: string) {
+  if (
+    env.SKYDIVE_TRANSPORT === 'sse' ||
+    !/^https:\/\/api\.openai\.com(?:\/v1)?\/*$/.test(env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1')
+  )
+    return
+  return {
+    apiKey: env.OPENAI_API_KEY,
+    model: model ?? env.OPENAI_RESPONSES_MODEL ?? DEFAULT_RESPONSES_MODEL,
+    warmup: env.SKYDIVE_WS_WARMUP === '1',
+    serviceTier: env.SKYDIVE_SERVICE_TIER,
+  }
+}
+
+// A socket is handed out once, never returned with another task's history.
+export class ResponsesWsPool {
+  private idle?: { session: ResponsesWsSession; options: WsOptions; timer: NodeJS.Timeout }
+  private stopped = false
+  private readonly create: (options: WsOptions) => ResponsesWsSession
+
+  constructor(create = (options: WsOptions) => new ResponsesWsSession(options)) {
+    this.create = create
+  }
+
+  start(env: NodeJS.ProcessEnv) {
+    const options = wsOptions(env)
+    if (options?.apiKey && !this.idle) this.fill(options)
+  }
+
+  private fill(options: WsOptions) {
+    if (this.stopped || !options.apiKey) return
+    const session = this.create(options)
+    const discard = () => {
+      if (this.idle?.session === session) void this.release()?.session.close()
+    }
+    this.idle = { session, options, timer: setTimeout(discard, 50_000).unref() }
+    session.onIdleError = discard
+    void session.connect().catch(discard)
+  }
+
+  private release() {
+    const idle = this.idle
+    if (idle) {
+      this.idle = undefined
+      clearTimeout(idle.timer)
+      idle.session.onIdleError = undefined
+    }
+    return idle
+  }
+
+  take(options: WsOptions) {
+    const idle = this.release()
+    this.fill(options)
+    if (!idle) return
+    const old = idle.options
+    if (
+      old.apiKey === options.apiKey &&
+      old.model === options.model &&
+      old.warmup === options.warmup &&
+      old.serviceTier === options.serviceTier
+    )
+      return idle.session
+    void idle.session.close()
+  }
+
+  async stop() {
+    this.stopped = true
+    await this.release()?.session.close()
+  }
+}
+
 export function liveProvider(
   provider: Provider = 'auto',
   model?: string,
   server?: OpenCodeServer,
   env = process.env,
+  pool?: ResponsesWsPool,
 ): LiveSession {
   const selected = canonicalProvider(provider)
-  if (selected === 'auto') {
-    const name = autoProvider(env)
-    return new AutoSession({
-      primary: name && { name, session: liveProvider(name, model, server, env) },
-      opencode: !name || hasOpenCode(env) ? new OpenCodeServeLiveSession(openCodeModel(env), server) : undefined,
-    })
+  if (selected === 'auto' || selected === 'openai-responses') {
+    const name = selected === 'auto' ? autoProvider(env) : selected
+    const opencode =
+      selected === 'auto' && (!name || hasOpenCode(env))
+        ? new OpenCodeServeLiveSession(openCodeModel(env), server)
+        : undefined
+    if (name !== 'openai-responses')
+      return new AutoSession({ primary: name && { name, session: liveProvider(name, model, server, env) }, opencode })
+    const options = {
+      model: model ?? env.OPENAI_RESPONSES_MODEL,
+      apiKey: env.OPENAI_API_KEY,
+      serviceTier: env.SKYDIVE_SERVICE_TIER,
+    }
+    const baseUrl = env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1'
+    const session = new OpenAIResponsesLiveSession({ ...options, baseUrl })
+    const config = wsOptions(env, model)
+    const ws = config ? (pool?.take(config) ?? new ResponsesWsSession(config)) : undefined
+    if (!ws && selected !== 'auto') return session
+    return new AutoSession({ ws, primary: { name, session }, opencode })
   }
   if (selected === 'openai-realtime')
     return new OpenAIRealtimeLiveSession({ model: model ?? env.OPENAI_REALTIME_MODEL, apiKey: env.OPENAI_API_KEY })
-  if (selected === 'openai-responses')
-    return new OpenAIResponsesLiveSession({
-      model: model ?? env.OPENAI_RESPONSES_MODEL,
-      apiKey: env.OPENAI_API_KEY,
-      baseUrl: env.OPENAI_BASE_URL,
-    })
   if (selected === 'anthropic') return new AnthropicLiveSession({ model }, env)
   if (selected === 'openai-compatible') return new OpenAICompatibleLiveSession({ model }, env)
   if (selected === 'gemini') return new GeminiLiveSession({ model, apiKey: env.GEMINI_API_KEY })
@@ -85,12 +167,15 @@ export function liveProvider(
 export class ProviderInterrupted extends Error {}
 
 interface Tiers {
+  ws?: ResponsesWsSession
   primary?: { name: NonNullable<ReturnType<typeof autoProvider>>; session: LiveSession }
   responses?: LiveSession
   opencode?: LiveSession
 }
 export class AutoSession implements LiveSession {
   private active: LiveSession
+  private pendingSocket?: ResponsesWsSession
+  private previousStats?: LiveStats
   private readonly tiers: Tiers
   private closed = false
   fallbackReason?: string
@@ -100,32 +185,65 @@ export class AutoSession implements LiveSession {
   get usesMessageHistory() {
     return this.active.usesMessageHistory
   }
-  get canFallback() {
-    return !!this.tiers.opencode && this.active !== this.tiers.opencode
+  get prepare() {
+    return this.pendingSocket?.prepare
   }
-  get stats() {
-    return this.active.stats
+  get supportsSteer() {
+    return this.active.supportsSteer
+  }
+  get canFallback() {
+    return this.active === this.tiers.ws || (!!this.tiers.opencode && this.active !== this.tiers.opencode)
+  }
+  get stats(): LiveStats | undefined {
+    const prior = this.previousStats
+    const current = this.active.stats
+    if (!prior || !current) return current ?? prior
+    return {
+      prompts: prior.prompts + current.prompts,
+      started: prior.started + current.started,
+      firstTokens: prior.firstTokens + current.firstTokens,
+      deltas: prior.deltas + current.deltas,
+      interruptions: prior.interruptions + current.interruptions,
+      cost: prior.cost + current.cost,
+      tokens: [...prior.tokens, ...current.tokens],
+    }
   }
 
   constructor(tiers: Tiers) {
     this.tiers = tiers
+    this.pendingSocket = tiers.ws
     const first = tiers.primary?.session ?? tiers.responses ?? tiers.opencode
     if (!first) throw new Error('No provider available')
     this.active = first
     if (first === tiers.opencode) this.fallbackReason = 'missing_key'
   }
   private async advance(error: unknown) {
-    const reason = error instanceof LiveError ? error.code : 'connection'
+    if (this.closed) throw error
+    const socket = this.active === this.tiers.ws ? this.tiers.ws : undefined
+    if (socket && error instanceof SteerUnavailable) {
+      try {
+        return await socket.reconnect()
+      } catch {
+        // A failed fresh handshake takes the same SSE path as a lost connection.
+      }
+    }
+    const reason = error instanceof LiveError && (!socket || error.code === 'timeout') ? error.code : 'connection'
     if (!['authentication', 'quota', 'connection', 'timeout'].includes(reason)) throw error
-    const next = this.tiers.opencode
+    const next = socket ? this.tiers.primary?.session : this.tiers.opencode
     if (this.closed || !next || this.active === next) throw error
     this.fallbackReason = reason
     await this.active.close()
     if (this.closed) throw error
+    this.previousStats = this.stats
     this.active = next
     await this.connect()
   }
   async connect() {
+    if (this.closed) throw new LiveError('connection')
+    if (this.pendingSocket) {
+      this.active = this.pendingSocket
+      this.pendingSocket = undefined
+    }
     try {
       await this.active.connect()
     } catch (error) {
@@ -157,6 +275,7 @@ export class AutoSession implements LiveSession {
   }
   close() {
     this.closed = true
+    void this.pendingSocket?.close()
     return this.active.close()
   }
 }

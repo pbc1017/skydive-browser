@@ -5,6 +5,23 @@ import type { SignedRef } from '../types.ts'
 
 export class InvalidPeekTarget extends Error {}
 
+// A large embedded editor or SVG map can expose only its toolbar to AX.
+export async function hasVisualPanel(tab: TabPage) {
+  return tab.page.locator('iframe, svg:has(path)').evaluateAll(elements =>
+    elements.some(el => {
+      const box = el.getBoundingClientRect()
+      const width = Math.min(box.right, innerWidth) - Math.max(box.left, 0)
+      const height = Math.min(box.bottom, innerHeight) - Math.max(box.top, 0)
+      return (
+        width > 0 &&
+        height > 0 &&
+        width * height >= (innerWidth * innerHeight) / 8 &&
+        el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+      )
+    }),
+  )
+}
+
 export type Point = { x: number; y: number }
 export type Rect = Point & { width: number; height: number }
 interface PeekTarget {

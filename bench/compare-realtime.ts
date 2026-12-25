@@ -13,6 +13,7 @@ import {
 import { formTask, type Live, live, type Run } from './live.ts'
 
 const env = localEnv()
+env.SKYDIVE_TRANSPORT = 'sse'
 const routes = [
   { name: 'OpenCode SSE', provider: 'opencode', model: openCodeModel(env) },
   {

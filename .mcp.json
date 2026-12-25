@@ -2,7 +2,7 @@
   "mcpServers": {
     "skydive-browser": {
       "command": "npx",
-      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser#v0.1.1", "skydive-browser-mcp"]
+      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser#v0.1.2", "skydive-browser-mcp"]
     }
   }
 }

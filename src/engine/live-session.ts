@@ -15,6 +15,9 @@ export function openCodeModel(env = process.env) {
 export interface LiveSession {
   // Message-based sessions supply the system prompt and retain only completed pairs.
   readonly usesMessageHistory?: boolean
+  readonly supportsSteer?: boolean
+  // Start setup while tabs and AX are being prepared. connect() joins it.
+  prepare?(): void
   connect(): Promise<void>
   reconnect?(error?: unknown): Promise<void>
   pushObservation(delta: string, imageCrop?: string): Promise<void>
@@ -344,7 +347,7 @@ export function providerError(code: unknown, fallback: LiveError['code'] = 'conn
   return new LiveError(fallback)
 }
 
-abstract class SocketSession<Message> extends DuplexSession {
+export abstract class SocketSession<Message> extends DuplexSession {
   protected options: SocketOptions
   protected ready = Promise.withResolvers<void>()
   private ws?: WebSocket
@@ -354,15 +357,21 @@ abstract class SocketSession<Message> extends DuplexSession {
   }
   protected abstract setup(): void
   protected abstract receive(message: Message): void
+  protected retryRequest(_message: Message) {
+    return false
+  }
+  protected socketError(_type: string, code: unknown): Error {
+    return providerError(code)
+  }
   protected send(message: object) {
     if (this.ws?.readyState !== WebSocket.OPEN) throw new Error('Live socket unavailable')
     this.ws.send(JSON.stringify(message))
   }
-  protected async open(url: string, headers: Record<string, string>) {
+  protected async open(url: string, headers: Record<string, string>, setupTimeoutMs = 15_000) {
     if (this.ws) return this.ready.promise
     let ws: WebSocket
     try {
-      ws = new WebSocket(url, { headers, handshakeTimeout: 10000 })
+      ws = new WebSocket(url, { headers, handshakeTimeout: Math.min(10_000, setupTimeoutMs) })
       this.ws = ws
     } catch {
       throw providerError(undefined)
@@ -372,7 +381,13 @@ abstract class SocketSession<Message> extends DuplexSession {
       this.ready.reject(error)
       this.fail(error)
     }
-    ws.on('error', error => fail(providerError(/^Unexpected server response: (\d+)$/.exec(error.message)?.[1])))
+    ws.on('error', error =>
+      fail(
+        error.message === 'Opening handshake has timed out'
+          ? new LiveError('timeout')
+          : providerError(/^Unexpected server response: (\d+)$/.exec(error.message)?.[1]),
+      ),
+    )
     ws.on('close', () => fail(providerError(undefined)))
     ws.on('open', () => {
       if (this.ws !== ws) return
@@ -386,18 +401,24 @@ abstract class SocketSession<Message> extends DuplexSession {
       if (this.ws !== ws) return
       try {
         const message = JSON.parse(raw.toString())
-        if (message.error) return fail(providerError(message.error.code ?? message.error.status ?? message.error.type))
+        if (this.retryRequest(message)) return
+        if (message.error)
+          return fail(this.socketError(message.type, message.error.code ?? message.error.status ?? message.error.type))
         this.receive(message)
       } catch {
         fail(providerError(undefined))
       }
     })
+    // Bound the entire setup, including DNS and warmup. All callers joining
+    // prepare() must observe the same timeout before the socket is terminated.
+    const timer = setTimeout(() => fail(new LiveError('timeout')), setupTimeoutMs)
     try {
-      await bounded(this.ready.promise, 15000, 'Live setup')
+      await this.ready.promise
     } catch (error) {
       await this.close()
-      if (error instanceof Error && error.message === 'Live setup timed out') throw new LiveError('timeout')
       throw error
+    } finally {
+      clearTimeout(timer)
     }
   }
   async reconnect() {
@@ -514,10 +535,33 @@ export class OpenAIRealtimeLiveSession extends SocketSession<RealtimeMessage> {
   }
 }
 
+export function responsesInput(items: { text: string; image?: string }[]) {
+  return items.map(({ text, image }) => ({
+    role: 'user',
+    content: [{ type: 'input_text', text }, ...(image ? [{ type: 'input_image', image_url: image }] : [])],
+  }))
+}
+
+let tierDisabled = false
+
+export function serviceTier(value: string | undefined, official: boolean) {
+  if (tierDisabled) return
+  const tier = value ?? (official ? 'priority' : undefined)
+  if (tier === 'priority' || tier === 'auto' || tier === 'flex') return tier
+}
+
+// Only call for rejected tiered requests before any output has been delivered.
+export function rejectTier(status: unknown, error: unknown) {
+  if (String(status) !== '400' && !/invalid_request_error|service[_ ]tier/i.test(JSON.stringify(error))) return false
+  tierDisabled = true
+  return true
+}
+
 interface ResponsesOptions {
   apiKey?: string
   model?: string
   baseUrl?: string
+  serviceTier?: string
 }
 
 export class OpenAIResponsesLiveSession extends DuplexSession {
@@ -542,16 +586,19 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
 
   protected async generate() {
     this.controller = new AbortController()
-    const { signal } = this.controller
+    return this.request(responsesInput(this.pending.splice(0)), this.controller.signal)
+  }
+
+  private async request(input: object[], signal: AbortSignal): Promise<void> {
     const base = (this.options.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(
       /\/+$/,
       '',
     )
     const url = `${base.endsWith('/v1') ? base : `${base}/v1`}/responses`
-    const input = this.pending.splice(0).map(({ text, image }) => ({
-      role: 'user',
-      content: [{ type: 'input_text', text }, ...(image ? [{ type: 'input_image', image_url: image }] : [])],
-    }))
+    const tier = serviceTier(
+      this.options.serviceTier ?? process.env.SKYDIVE_SERVICE_TIER,
+      url === 'https://api.openai.com/v1/responses',
+    )
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -564,6 +611,7 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
         },
         body: JSON.stringify({
           model: this.options.model ?? process.env.OPENAI_RESPONSES_MODEL ?? DEFAULT_RESPONSES_MODEL,
+          service_tier: tier,
           input,
           stream: true,
           previous_response_id: this.previous,
@@ -573,7 +621,9 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
       })
       if (signal.aborted) return
       if (!response.ok || !response.body) {
-        await response.body?.cancel()
+        const error =
+          tier && response.status > 400 && response.status < 500 ? await response.text() : await response.body?.cancel()
+        if (tier && !signal.aborted && rejectTier(response.status, error)) return this.request(input, signal)
         throw providerError(response.status, response.status >= 500 ? 'connection' : 'response_failed')
       }
       this.stats.started++
@@ -583,6 +633,9 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
         const event = JSON.parse(data)
         const result = event.response
         if (event.type === 'error' || event.type === 'response.failed' || event.error) {
+          const error = result?.error ?? event.error ?? event
+          if (tier && first && rejectTier(event.status ?? error.status ?? error.code, error))
+            return this.request(input, signal)
           throw providerError(result?.error?.code ?? event.error?.code ?? event.code, 'response_failed')
         }
         if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {

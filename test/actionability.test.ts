@@ -11,6 +11,7 @@ import { EpochWatcher } from '../src/guard/epoch-watcher.ts'
 import { RefRegistry } from '../src/observation/ref-registry.ts'
 import { defined } from './defined.ts'
 import { form, serve } from './frame-fixture.ts'
+import { responsesFixture } from './responses-fixture.ts'
 
 let browser: Browser
 before(async () => {
@@ -20,13 +21,13 @@ after(async () => {
   await browser?.close()
 })
 
-async function fixture(t: TestContext, html: string, origin?: string) {
+async function fixture(t: TestContext, html: string, origin?: string, tabId = 'test') {
   const page = await browser.newPage()
   t.after(() => page.close())
   if (origin) await page.goto(origin)
   await page.setContent(html)
   const session = await page.context().newCDPSession(page)
-  const tab: TabPage = { tabId: 'test', page, session }
+  const tab: TabPage = { tabId, page, session }
   const watcher = new EpochWatcher(tab.tabId)
   const registry = new RefRegistry(tab.tabId)
   watcher.start(page)
@@ -779,6 +780,108 @@ test('type_text inserts at the caret in textareas and contenteditable, including
       'aλ🙂b',
     )
   }
+})
+
+test('DOM: a matching definition is available on demand without sending pixels or changing the baseline', async t => {
+  const { state } = await fixture(
+    t,
+    `<button>Search</button><a href="#"></a><dl><dt>Example</dt><dd>Read <b>this</b> entry.</dd></dl>`,
+  )
+  const live = new ScriptedLiveSession([['t1 snapshot Example'], ['done verified']])
+  await new StreamOperator(new Map([['test', state]]), live).run('read', { agentId: 'test', assertOwner() {} })
+  assert.equal(live.observations.length, 2)
+  assert.ok(live.observations.every(o => !o.image))
+  assert.doesNotMatch(defined(live.observations[0]).text, /Read this entry/)
+  assert.match(defined(live.observations[1]).text, /Example: Read this entry\..*\n.*\(no change\)/s)
+})
+
+test('Large cross-origin and SVG panels get a first frame beside named AX controls', async t => {
+  const child = (await serve(t, '<button>Go</button>')).replace('127.0.0.1', 'localhost')
+  const origin = await serve(t, '')
+  for (const panel of [
+    `<iframe width=700 height=500 src="${child}"></iframe>`,
+    `<svg width="700" height="500"><path d="M0 0 L40 40"/></svg>`,
+  ]) {
+    const { state } = await fixture(t, `<button>Menu</button>${panel}`, origin)
+    const live = new ScriptedLiveSession([['done verified']])
+    await new StreamOperator(new Map([['test', state]]), live).run('inspect', { agentId: 'test', assertOwner() {} })
+    assert.match(defined(live.observations[0]).text, /button "Menu".*\[PEEK t1 viewport=/s)
+    assert.match(defined(live.observations[0]?.image), /^data:image\/jpeg;/)
+  }
+})
+
+test('Canvas with controls: one frame per changed coordinate batch, identical pixels suppressed', async t => {
+  const { state } = await fixture(
+    t,
+    `<canvas width=240 height=180></canvas><button>Menu</button>
+    <script>
+      const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d')
+      canvas.onmousemove=e=>{ctx.fillStyle=e.buttons?'red':'blue';ctx.fillRect(e.offsetX,e.offsetY,8,8)}
+      canvas.onclick=()=>{ctx.fillStyle='green';ctx.fillRect(0,0,20,20)}
+      canvas.ondblclick=()=>{ctx.fillStyle='orange';ctx.fillRect(0,0,20,20)}
+    </script>`,
+  )
+  const live = new ScriptedLiveSession(
+    ['hover_xy 60 60', 'hover_xy 60 60', 'click_xy 60 60', 'dblclick_xy 60 60', 'drag_xy 60 60 120 120']
+      .map(cmd => [`t1 ${cmd}`])
+      .concat([['done verified']]),
+  )
+  const run = await new StreamOperator(new Map([['test', state]]), live).run('draw', {
+    agentId: 'test',
+    assertOwner() {},
+  })
+  assert.ok(run.results.every(r => !r.code))
+  assert.deepEqual(
+    live.observations.map(o => !!o.image),
+    [true, true, false, true, true, true],
+  )
+  assert.equal(new Set(live.observations.map(o => o.image)).size, 6)
+})
+
+test('Responses WS: nested cross-origin editor and canvas share one stream with one ruled JPEG per visual turn', async t => {
+  const origin = await serve(t, '')
+  const child = (
+    await serve(t, `<iframe srcdoc='<input aria-label=Editor><input type=file aria-label=File>'></iframe>`)
+  ).replace('127.0.0.1', 'localhost')
+  const form = await fixture(t, `<iframe src="${child}"></iframe>`, origin)
+  const art = await fixture(
+    t,
+    `<canvas aria-label="Chart" width="300" height="200" ondblclick="this.dataset.ok=1;this.style.background='red'"></canvas>`,
+    undefined,
+    'art',
+  )
+  const tabs = new Map([form.state, art.state].map(state => [state.tab.tabId, state]))
+  const mock = await responsesFixture(t, (_request, _send, id) => {
+    if (id !== 'r1') return 'done verified'
+    return [
+      `t1 type ${form.ref('Editor')} "Edited"`,
+      't2 hover_xy 30 30',
+      `t1 upload ${form.ref('File')} ${JSON.stringify(resolve('package.json'))}`,
+      't2 click_xy 32 32',
+      't2 dblclick_xy 40 40',
+      't2 drag_xy 45 45 70 70',
+      't2 scroll_xy 80 80 down 100',
+    ].join('\n')
+  })
+  const run = await new StreamOperator(tabs, mock.ws).run('edit', { agentId: 'test', assertOwner() {} })
+  assert.equal(run.summary, 'verified')
+  assert.equal(run.metrics.commandsExecuted, 7)
+  assert.ok(run.results.every(r => !r.code))
+  const inner = defined(form.page.frames()[2])
+  assert.equal(await inner.locator('[aria-label=Editor]').inputValue(), 'Edited')
+  assert.equal(
+    await inner.locator('[type=file]').evaluate(el => (el as HTMLInputElement).files?.[0]?.name),
+    'package.json',
+  )
+  assert.equal(await art.page.locator('canvas').getAttribute('data-ok'), '1')
+  const wire = JSON.stringify(mock.requests)
+  assert.match(wire.match(/PEEK t2 [^\]]+/)?.[0] ?? '', /viewport=.*clip=8,8,300,200/)
+  assert.deepEqual(
+    mock.requests.map(r => JSON.stringify(r).match(/data:image\/jpeg;base64,\/9j\//g)?.length),
+    [1, 1],
+  )
+  assert.doesNotMatch(wire, /PEEK t1 viewport=/)
+  assert.match(JSON.stringify(mock.requests[1]), /~ e\d+ textbox.*Edited/)
 })
 
 test('WebGL canvas: zoomed scrolled crop and trusted pointer, wheel, drag and keyboard events', async t => {

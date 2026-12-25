@@ -18,11 +18,16 @@ test('loadLocalEnv restricts keys, honors caller values and warns without secret
   loadLocalEnv()
   assert.equal(warnings.mock.callCount(), 0)
   process.env.GEMINI_API_KEY = 'caller'
-  writeFileSync(file, 'OPENAI_API_KEY="private-fixture"\nGEMINI_API_KEY=other\nIGNORED_TEST_KEY=bad\n', { mode: 0o644 })
+  writeFileSync(
+    file,
+    'OPENAI_API_KEY="private-fixture"\nGEMINI_API_KEY=other\nSKYDIVE_WS_WARMUP=1\nIGNORED_TEST_KEY=bad\n',
+    { mode: 0o644 },
+  )
   if (process.platform !== 'win32') chmodSync(file, 0o644)
   loadLocalEnv()
   assert.equal(process.env.OPENAI_API_KEY, 'private-fixture')
   assert.equal(process.env.GEMINI_API_KEY, 'caller')
+  assert.equal(process.env.SKYDIVE_WS_WARMUP, '1')
   assert.equal(process.env.IGNORED_TEST_KEY, undefined)
   if (process.platform === 'win32') return assert.equal(warnings.mock.callCount(), 0)
   assert.equal(warnings.mock.callCount(), 1)
@@ -148,6 +153,36 @@ test('stream provider precedence: request, environment, auto; CLI defers to daem
     assert.equal((await run()).providerUsed, ['terra', 'openai'].includes(provider) ? 'openai-responses' : provider)
     assert.equal((await run('gemini')).providerUsed, 'gemini')
   }
+})
+
+test('CLI: profile discovery, leased focus, eval and redirect waits use the same daemon identity', async t => {
+  const { base, parent, post } = await dynamicFixture(t)
+  const cli = async (command: string, ...args: string[]) => {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ['src/cli.ts', command, '--agent', 'a', '--tab', 'parent', ...args],
+      { env: { SKYDIVE_BROWSER_DAEMON_URL: base } },
+    )
+    return JSON.parse(stdout)
+  }
+  const send = parent.session.send.bind(parent.session)
+  Object.assign(parent.session, {
+    async send(method: string, params: { expression: string }) {
+      if (method === 'Page.bringToFront') return {}
+      if (method === 'Runtime.evaluate')
+        return { result: { type: 'number', value: params.expression === '1+2' ? 3 : 0 } }
+      return send(method as 'Page.enable')
+    },
+  })
+  Object.assign(parent.page, {
+    waitForURL: async (match: (url: URL) => boolean) => assert.ok(match(new URL('https://example.org/complete'))),
+  })
+  assert.equal((await cli('browser_profiles')).profiles.length, 2)
+  await assert.rejects(cli('tab_focus'), /HTTP 40/)
+  await post('/tabs/parent/claim')
+  assert.deepEqual(await cli('tab_focus'), { ok: true })
+  assert.deepEqual(await cli('tab_eval', '1+2'), { ok: true, value: 3 })
+  assert.equal((await cli('wait_url', '/complete', '500')).status, 'done')
 })
 
 test('auto discards partial DSL and preserves completed commands when Responses disconnects', async t => {

@@ -231,6 +231,29 @@ export async function readAx(
   return result
 }
 
+// A definition list's text is normally omitted from compact AX. Include the
+// matching entry only on a targeted query, without allocating extra refs.
+function definition(tree: AxNode[], query: string) {
+  const term = tree.find(
+    n => !n.ignored && n.role?.value === 'term' && String(n.name?.value).toLowerCase().includes(query),
+  )
+  if (!term) return
+  const byId = new Map(tree.map(n => [n.nodeId, n]))
+  const siblings = byId.get(term.parentId ?? '')?.childIds
+  if (!siblings) return
+  const entry = byId.get(siblings[siblings.indexOf(term.nodeId) + 1] ?? '')
+  if (entry?.role?.value !== 'definition' || entry.ignored) return
+  for (let n: AxNode | undefined = term; n; n = byId.get(n.parentId ?? '')) if (password(n)) return
+  const text = (n: AxNode | undefined): string => {
+    if (!n || password(n)) return ''
+    if (!n.ignored && n.role?.value === 'StaticText') return String(n.name?.value ?? '')
+    return n.childIds?.map(id => text(byId.get(id))).join('') ?? ''
+  }
+  return safeText(`${term.name?.value}: ${text(entry)}`)
+    .slice(0, 600)
+    .toWellFormed()
+}
+
 export async function takeSnapshot(
   source: TabPage | CDPSession,
   registry: RefRegistry,
@@ -252,8 +275,12 @@ export async function takeSnapshot(
   const meta = { tabId: registry.tabId, epoch, url: safeUrl(String(url ?? '')) }
   const canvas = tree.find(n => !n.ignored && String(n.role?.value).toLowerCase() === 'canvas')
   const controls = all.filter(n => interactive.has(n.role))
-  const hasCanvasOrEmptyInteractive = !controls.length || controls.some(n => !n.name) || !!canvas
+  // Unlabelled decorative links alone don't make a rich DOM page visual-only.
+  const hasCanvasOrEmptyInteractive =
+    !controls.some(n => n.name) || controls.some(n => !n.name && n.role !== 'link') || !!canvas
   const lines = [header(meta), ...nodes.map(formatNode)]
+  const context = query && !scope && definition(tree, query)
+  if (context) lines.splice(1, 0, JSON.stringify(context))
   if (hidden) lines.push(hiddenLine(hidden))
   const snapshot: AxSnapshot = {
     ...meta,

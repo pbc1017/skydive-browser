@@ -154,6 +154,7 @@ export function parseLine(line: string): Instruction {
       if (parts?.[1] && parts[2]) return { ...base, action, ref: parts[1], to: parts[2] }
       break
     }
+    case 'dblclick_xy':
     case 'click_xy':
     case 'hover_xy':
     case 'scroll_xy':
@@ -177,6 +178,7 @@ export function parseLine(line: string): Instruction {
         break
       }
       if (rest.length) break
+      if (action === 'dblclick_xy') return { ...base, action: 'click_xy', x, y, button: 'double' }
       if (action === 'hover_xy') return { ...base, action, x, y }
       if (x2 === undefined || y2 === undefined) break
       if (action === 'drag_xy') return { ...base, action, x1: x, y1: y, x2, y2 }
