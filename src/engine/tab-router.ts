@@ -310,7 +310,9 @@ export class TabRouter {
       if (ref && (action !== 'peek' || inChild)) {
         for (const signed of destination ? [ref, destination] : [ref]) {
           const pin = await pinLocator(state.tab, signed, action, cleanups)
-          if (!pin) return fail('AMBIGUOUS_OR_MISSING')
+          // Await failure observation before async pin cleanup in finally.
+          // Otherwise a lease rejection can go unhandled while cleanup stalls.
+          if (!pin) return await fail('AMBIGUOUS_OR_MISSING')
           pins.push(pin)
         }
       }
@@ -324,7 +326,7 @@ export class TabRouter {
       } else if (destination && destination.frameId !== ref?.frameId) {
         // Playwright reports both boxes in the main frame's viewport, even for OOPIFs.
         const [src, dst] = await Promise.all(pins.map(pin => pin.boundingBox(timeout)))
-        if (!src || !dst) return fail('OCCLUDED_BY_OVERLAY')
+        if (!src || !dst) return await fail('OCCLUDED_BY_OVERLAY')
         points = [center(src), center(dst)]
       }
       if (points.length) {
@@ -340,9 +342,9 @@ export class TabRouter {
               y <= view.clientHeight,
           )
         )
-          return fail('OUT_OF_BOUNDS')
+          return await fail('OUT_OF_BOUNDS')
       }
-      if (!valid()) return fail('STALE_EPOCH')
+      if (!valid()) return await fail('STALE_EPOCH')
       const target = pins[0]
       this.options.onStart?.()
       if (
@@ -426,7 +428,7 @@ export class TabRouter {
           )
           extra.imageCrop = frame.image
           value = frame.geometry
-          if (!valid()) return fail('STALE_EPOCH')
+          if (!valid()) return await fail('STALE_EPOCH')
           const hash = imageHash(extra.imageCrop)
           const prior = this.peekHashes.get(tabId)
           effect = prior === undefined ? 'unknown' : prior === hash ? 'unchanged' : 'changed'
@@ -454,7 +456,7 @@ export class TabRouter {
             cleanups,
             report: !!this.options.delivered,
           })
-          if ('failure' in outcome) return fail(outcome.failure)
+          if ('failure' in outcome) return await fail(outcome.failure)
           value = outcome.value
           effect = outcome.effect
           if (outcome.code) extra.code = outcome.code
@@ -480,8 +482,8 @@ export class TabRouter {
       this.metrics.commandsExecuted++
       return { tabId, action, epoch: watcher.epoch, effect, value, ...extra }
     } catch (error) {
-      if (navigation.aborted && (history || action === 'goto')) return fail('NAVIGATION_CANCELED')
-      if (error instanceof InvalidPeekTarget) return fail('INVALID_PEEK_TARGET')
+      if (navigation.aborted && (history || action === 'goto')) return await fail('NAVIGATION_CANCELED')
+      if (error instanceof InvalidPeekTarget) return await fail('INVALID_PEEK_TARGET')
       if (error instanceof UncommittedNavigation) throw error
       if (pins.length && this.stopped.signal.aborted && !signal?.aborted) {
         // A handoff can interrupt Playwright after input has reached the browser.
@@ -489,11 +491,11 @@ export class TabRouter {
         if (dispatched) this.options.onEffect?.(tabId, cmd, 'unknown', irreversible)
         return { tabId, action, epoch: watcher.epoch, effect: 'unknown', code: 'DROPPED' }
       }
-      if (this.blocked.has(tabId) && before !== watcher.epoch) return fail('STALE_EPOCH')
+      if (this.blocked.has(tabId) && before !== watcher.epoch) return await fail('STALE_EPOCH')
       if (ref && error instanceof Error) {
-        if (inChild && !state.tab.frames?.get(ref.frameId)) return fail('AMBIGUOUS_OR_MISSING')
+        if (inChild && !state.tab.frames?.get(ref.frameId)) return await fail('AMBIGUOUS_OR_MISSING')
         if (/intercepts pointer events|not visible|outside of the viewport|not in the viewport/i.test(error.message)) {
-          return fail('OCCLUDED_BY_OVERLAY')
+          return await fail('OCCLUDED_BY_OVERLAY')
         }
         if (
           error.name === 'TimeoutError' ||
@@ -501,7 +503,7 @@ export class TabRouter {
             error.message,
           )
         ) {
-          return fail('AMBIGUOUS_OR_MISSING')
+          return await fail('AMBIGUOUS_OR_MISSING')
         }
       }
       throw error

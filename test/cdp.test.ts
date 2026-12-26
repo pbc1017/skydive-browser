@@ -184,7 +184,7 @@ test('opener serializes JSON lines, verifies fresh target contexts and restarts 
     ['new1', 'new2'],
   )
   for (const invalid of ['wrong', 'missing', 'two']) await assert.rejects(open(invalid), /Unverified/)
-  await assert.rejects(open('crash'), /outcome unknown/)
+  await assert.rejects(open('crash'), { code: 'TAB_OPENER_FAILED', message: /outcome unknown/ })
   assert.equal((await open('new3')).tabId, 'new3')
   assert.deepEqual(entries(), [
     'start',

@@ -174,9 +174,16 @@ export function header(snapshot: Pick<AxSnapshot, 'tabId' | 'epoch' | 'url'>) {
   return `TAB ${snapshot.tabId} v${snapshot.epoch} ${snapshot.url}`
 }
 
+export class InvalidSelector extends SyntaxError {}
+
 export async function scopeIds(session: CDPSession, selector: string, rootId?: number) {
   const nodeId = rootId ?? (await session.send('DOM.getDocument', { depth: 0 })).root.nodeId
-  const { nodeIds } = await session.send('DOM.querySelectorAll', { nodeId, selector })
+  const { nodeIds } = await session.send('DOM.querySelectorAll', { nodeId, selector }).catch(error => {
+    if (error instanceof Error && /DOM Error while querying|invalid selector/i.test(error.message)) {
+      throw new InvalidSelector()
+    }
+    throw error
+  })
   const ids = new Set<number>()
   // A selector root can be absent from AX (e.g. an ignored <div>).
   for (const nodeId of nodeIds) {

@@ -74,7 +74,7 @@ export async function startMcp() {
     approvalTokens: z.array(z.string()).optional().describe('Legacy field; ignored.'),
   }
   const tools = [
-    ['browser_profiles', 'List available browser profiles.', {}, 'profiles'],
+    ['browser_profiles', 'List CDP profile mappings. This does not test an external tab opener.', {}, 'profiles'],
     ['tab_list', 'List browser tabs without attaching.', { profile }, 'list'],
     [
       'tab_open',
@@ -111,7 +111,7 @@ export async function startMcp() {
         tabId,
         ...output,
         ...budget,
-        selector: z.string().optional(),
+        selector: z.string().optional().describe('Standard CSS only. Use query for text matching.'),
         query: z.string().optional(),
         diff: z.boolean().optional(),
         forceRefresh: z.boolean().optional().describe('Bypass the short-lived AX snapshot cache.'),

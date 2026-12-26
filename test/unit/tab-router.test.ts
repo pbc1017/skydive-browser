@@ -121,6 +121,36 @@ test('TabRouter: clicks preserve queued commands for HTTP query/hash changes onl
   }
 })
 
+test('TabRouter: lease loss during failure observation is handled before slow pin cleanup', async () => {
+  const tabs = engineTabs('A')
+  const { tab, registry, watcher } = defined(tabs.get('A'))
+  await takeSnapshot(tab.session, registry, watcher.epoch)
+  const send = tab.session.send.bind(tab.session)
+  const order: string[] = []
+  Object.assign(tab.session, {
+    async send(method: string) {
+      if (method === 'Runtime.releaseObject') {
+        order.push('cleanup')
+        await delay(5)
+      }
+      return send(method as 'Page.enable')
+    },
+  })
+  let checks = 0
+  const router = new TabRouter(tabs, {
+    ...options,
+    assertOwner() {
+      if (++checks > 1) {
+        order.push('expired')
+        throw new Error('Lease expired')
+      }
+    },
+  })
+  router.enqueue({ tab: 'A', action: 'click', ref: 'e2' })
+  await assert.rejects(router.drain(), /Lease expired/)
+  assert.deepEqual(order, ['expired', 'cleanup'])
+})
+
 test('TabRouter: stale epochs and missing refs drop only the affected FIFO', async () => {
   const tabs = engineTabs('A', 'B', 'C')
   const router = new TabRouter(tabs, options)

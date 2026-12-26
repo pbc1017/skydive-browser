@@ -52,6 +52,20 @@ function parseProfiles(json: string) {
   }
 }
 
+export class TabOpenerError extends Error {
+  readonly code = 'TAB_OPENER_FAILED'
+  constructor() {
+    super('Tab opener failed; creation outcome unknown. Check the profile connection and list tabs before retrying.')
+  }
+}
+
+export class TabAttachTimeout extends Error {
+  readonly code = 'TAB_ATTACH_TIMEOUT'
+  constructor() {
+    super('Timed out waiting for the requested page. List tabs to verify the target.')
+  }
+}
+
 // The protocol has no request IDs. Only one request may be outstanding, and
 // a broken pipe invalidates its outcome even when a new child can be started.
 class TabOpener {
@@ -70,7 +84,7 @@ class TabOpener {
     const fail = () => {
       if (child !== this.child) return
       this.child = undefined
-      this.pending?.reject(new Error('Tab opener failed; creation outcome unknown'))
+      this.pending?.reject(new TabOpenerError())
       this.pending = undefined
       child.kill()
     }
@@ -432,7 +446,7 @@ class Connection {
       // CDP can acknowledge createTarget before Playwright publishes the page.
       await new Promise(resolve => setTimeout(resolve, 40))
     } while (Date.now() < deadline)
-    throw new Error(`No Playwright page for target ${targetId}`)
+    throw new TabAttachTimeout()
   }
 
   dispose() {

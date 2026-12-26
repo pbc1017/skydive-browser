@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import { z } from 'zod'
-import { type BrowserAdapter, CdpBroker, type TabPage } from './broker/cdp.ts'
+import { type BrowserAdapter, CdpBroker, TabAttachTimeout, TabOpenerError, type TabPage } from './broker/cdp.ts'
 import { LeaseRequiredError, LockManager, TabLockedError } from './broker/lock-manager.ts'
 import { ensureCommittedNavigation, UncommittedNavigation } from './broker/navigation.ts'
 import { trackEvents } from './broker/tab-events.ts'
@@ -23,7 +23,7 @@ import { StreamOperator } from './engine/stream-operator.ts'
 import { compactResults, type Observation, type TabOperations } from './engine/tab-router.ts'
 import { EpochWatcher } from './guard/epoch-watcher.ts'
 import { diffSnapshots } from './observation/ax-diff.ts'
-import { scopeIds, takeSnapshot } from './observation/ax-snapshot.ts'
+import { InvalidSelector, scopeIds, takeSnapshot } from './observation/ax-snapshot.ts'
 import { collectDiagnostics, consoleOptions, networkOptions } from './observation/diagnostics.ts'
 import { RefRegistry } from './observation/ref-registry.ts'
 import { SnapshotCache } from './observation/snapshot-cache.ts'
@@ -111,6 +111,15 @@ class ActionDisconnected extends Error {
   constructor() {
     super('CDP disconnected during execution. Verify the tab before retrying.')
   }
+}
+
+function isPublicBrokerError(error: unknown) {
+  return (
+    error instanceof UncommittedNavigation ||
+    error instanceof ActionDisconnected ||
+    error instanceof TabOpenerError ||
+    error instanceof TabAttachTimeout
+  )
 }
 
 function sessionInput(op: string, body: unknown) {
@@ -658,7 +667,7 @@ export function createDaemon(
           error => {
             record.state.status = lifetime.aborted ? 'aborted' : 'failed'
             if (!lifetime.aborted) {
-              if (error instanceof UncommittedNavigation || error instanceof ActionDisconnected) {
+              if (isPublicBrokerError(error)) {
                 Object.assign(record.state, { error: error.message, code: error.code })
               } else {
                 record.state.error = 'Stream operation failed'
@@ -855,8 +864,10 @@ export function createDaemon(
         res.writeHead(502).end(JSON.stringify({ code: error.code, error: 'Stream operation failed' }))
         return
       }
-      if (error instanceof UncommittedNavigation || error instanceof ActionDisconnected) {
-        res.writeHead(502).end(JSON.stringify({ code: error.code, error: error.message }))
+      if (isPublicBrokerError(error)) {
+        res
+          .writeHead(error instanceof TabAttachTimeout ? 504 : 502)
+          .end(JSON.stringify({ code: error.code, error: error.message }))
         return
       }
       if (error instanceof TabLockedError) {
@@ -880,9 +891,11 @@ export function createDaemon(
       const message =
         error instanceof HttpError || error instanceof LeaseRequiredError
           ? error.message
-          : status === 400
-            ? 'Invalid request'
-            : 'Broker operation failed'
+          : error instanceof InvalidSelector
+            ? 'Invalid CSS selector'
+            : status === 400
+              ? 'Invalid request'
+              : 'Broker operation failed'
       const action = sessionRoute.test(URL.parse(req.url ?? '/', 'http://127.0.0.1')?.pathname ?? '')
       res.writeHead(status).end(JSON.stringify(action ? { ok: false, error: safeText(message) } : { error: message }))
     }

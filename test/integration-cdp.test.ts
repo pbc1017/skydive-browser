@@ -73,6 +73,9 @@ test('CDP — local background fixtures only', async t => {
       t.after(close)
       await page.setContent(`<section><button>Local</button></section><iframe src="${remote}/"></iframe>`)
       const snapshot = () => env.post<{ cacheHit: boolean; text: string }>(`/tabs/${tabId}/snapshot`, { agentId })
+      await assert.rejects(env.post(`/tabs/${tabId}/snapshot`, { agentId, selector: 'button:has-text("Local")' }), {
+        status: 400,
+      })
       assert.match((await snapshot()).text, /Remote/)
       const walks = t.mock.method(defined(tab.frames), 'visible')
       assert.equal((await snapshot()).cacheHit, true)

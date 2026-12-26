@@ -10,16 +10,16 @@ export class UncommittedNavigation extends Error {
   }
 }
 
-async function isUncommittedNavigation(page: Page, cdp: CDPSession) {
+async function navigationState(page: Page, cdp: CDPSession) {
   if (page.isClosed()) throw new Error('Page closed')
   const {
     frameTree: { frame },
   } = await cdp.send('Page.getFrameTree')
-  if (frame.unreachableUrl) return false
+  if (frame.unreachableUrl) return 'unreachable'
   const blank = (url: string | undefined) => url === '' || url === 'about:blank'
-  if (blank(frame.url)) return true
+  if (blank(frame.url)) return 'blank'
   const { root } = await cdp.send('DOM.getDocument', { depth: 0 })
-  return blank(root.documentURL)
+  return blank(root.documentURL) ? 'blank' : 'committed'
 }
 
 // A popup may be a form target. Only replay an observed, direct main-frame GET.
@@ -49,29 +49,40 @@ export async function ensureCommittedNavigation(
   failures?: () => string,
   signal?: AbortSignal,
 ): Promise<true | undefined> {
+  const probe = () => bounded(navigationState(page, session))
   let failed = false
+  let timedOutOnBlank = false
   if (url) {
+    const fresh = page.url() === 'about:blank'
     try {
       await page.goto(url, { waitUntil, timeout: 15000, ...(signal && { signal }) })
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted()
       failed = true
+      timedOutOnBlank = fresh && error instanceof Error && error.name === 'TimeoutError'
     }
   }
-  const probe = () => bounded(isUncommittedNavigation(page, session))
-  if ((url && !/^https?:\/\//i.test(url)) || !(await probe())) {
+  if (url && !/^https?:\/\//i.test(url)) {
     if (failed) throw new Error('Initial navigation failed')
     return
   }
-  await delay(400)
-  if (!(await probe())) {
+  let state = await probe()
+  const late = state === 'blank'
+  if (late) {
+    await delay(400)
+    state = await probe()
+  }
+  if (state !== 'blank') {
+    // A slow load can time out after commit. Never accept a prior document
+    // on a borrowed tab or a browser error page as a successful navigation.
+    const committed = state === 'committed' && (late || (timedOutOnBlank && /^https?:\/\//i.test(page.url())))
+    if (failed && !committed) throw new Error('Initial navigation failed')
     if (failed && waitUntil !== 'commit') {
-      // The document committed during the grace period. Never replay its navigation.
       try {
         await page.waitForLoadState(waitUntil, { timeout: 8000, ...(signal && { signal }) })
-      } catch (error) {
+      } catch {
         signal?.throwIfAborted()
-        if (!(error instanceof Error && error.name === 'TimeoutError')) throw new Error('Initial navigation failed')
+        throw new Error('Initial navigation failed')
       }
     }
     return
@@ -82,7 +93,7 @@ export async function ensureCommittedNavigation(
   beforeRetry()
   try {
     await page.goto(expected, { waitUntil, timeout: 8000, ...(signal && { signal }) })
-    if (!(await probe())) return true
+    if ((await probe()) !== 'blank') return true
   } catch {
     /* Playwright exceptions can contain the complete URL. */
   }

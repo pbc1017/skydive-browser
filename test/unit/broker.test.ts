@@ -236,6 +236,16 @@ test('CDP: simultaneous lookups share one reconnect; retries are bounded to one'
   assert.equal(endpoints.length, 4)
 })
 
+test('CDP: a missing page times out without borrowing another target or replaying creation', async t => {
+  const { adapter, ids, requests } = await reconnectFixture(t)
+  ids.delete('tab')
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => (now += 16000))
+  await assert.rejects(adapter.openTab('beta', 'about:blank'), { code: 'TAB_ATTACH_TIMEOUT' })
+  assert.equal(requests.filter(method => method === 'Target.createTarget').length, 1)
+  assert.equal(requests.filter(method => method === 'Target.closeTarget').length, 1)
+})
+
 test('CDP: after sleep even cached profiles probe an apparently open socket once', async t => {
   const { adapter, endpoints, fail, requests } = await reconnectFixture(t)
   await adapter.profiles()

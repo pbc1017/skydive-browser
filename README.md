@@ -98,10 +98,10 @@ The default endpoint is `http://127.0.0.1:9222`. Override `SKYDIVE_BROWSER_CDP_U
 
 ### 2. Install as a Plugin
 
-Both plugins include the [skill](skills/skydive-browser/SKILL.md). The plugins and standalone MCP examples use `npx` to install the server from a pinned GitHub release tag (`#v0.1.3`). To check out the same release locally:
+Both plugins include the [skill](skills/skydive-browser/SKILL.md). The plugins and standalone MCP examples use `npx` to install the server from a pinned GitHub release tag (`#v0.1.4`). To check out the same release locally:
 
 ```sh
-git clone --branch v0.1.3 --depth 1 https://github.com/pbc1017/skydive-browser.git
+git clone --branch v0.1.4 --depth 1 https://github.com/pbc1017/skydive-browser.git
 ```
 
 | Client      | Run from the parent directory                                    |
@@ -117,13 +117,13 @@ Skip this step if you loaded a plugin. For a standalone stdio server, run the li
 
 ```sh
 # Antigravity
-agy mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.3 skydive-browser-mcp
+agy mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.4 skydive-browser-mcp
 # Claude Code
-claude mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.3 skydive-browser-mcp
+claude mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.4 skydive-browser-mcp
 # OpenCode
-opencode mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.3 skydive-browser-mcp
+opencode mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.4 skydive-browser-mcp
 # Codex
-codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.3 skydive-browser-mcp
+codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc1017/skydive-browser#v0.1.4 skydive-browser-mcp
 ```
 
 **Cursor:** merge this into `.cursor/mcp.json` in your project. The same entry works in Antigravity's `mcp_config.json` and Claude Code's `.mcp.json`.
@@ -133,7 +133,7 @@ codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc101
   "mcpServers": {
     "skydive-browser": {
       "command": "npx",
-      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser#v0.1.3", "skydive-browser-mcp"]
+      "args": ["-y", "--allow-git=root", "--package=github:pbc1017/skydive-browser#v0.1.4", "skydive-browser-mcp"]
     }
   }
 }
@@ -157,7 +157,7 @@ codex mcp add skydive-browser -- npx -y --allow-git=root --package=github:pbc101
 Build the CLI from a checkout and start the daemon if MCP hasn't already started it:
 
 ```sh
-git clone --branch v0.1.3 --depth 1 https://github.com/pbc1017/skydive-browser.git
+git clone --branch v0.1.4 --depth 1 https://github.com/pbc1017/skydive-browser.git
 cd skydive-browser
 npm ci
 node dist/cli.js daemon
@@ -317,6 +317,8 @@ Use executable paths without shell arguments. On Windows, use native executables
 - `SKYDIVE_BROWSER_PROFILES`: a static JSON map, e.g. `{"qa":"context-id"}`. Profile names match `[a-zA-Z0-9_-]{1,64}`. Use `open qa https://example.org` to select one.
 - `SKYDIVE_BROWSER_PROFILE_RESOLVER`: executable that prints the same JSON once per CDP connection when no static map is set.
 - `SKYDIVE_BROWSER_TAB_OPENER`: persistent executable for named contexts. Read one JSON line such as `{"profile":"qa","url":"about:blank"}` and reply with `{"targetId":"new-page-id"}` plus a newline. Reserve stdout for replies. The broker verifies the new target and its context before attaching.
+
+`connected` in `/profiles` describes the CDP mapping. It does not check an external opener's connection. If the opener stops responding, `TAB_OPENER_FAILED` means creation is uncertain. Check the host's profile connection and list existing tabs before opening another one.
 
 ## Development & AI-Native Checks
 

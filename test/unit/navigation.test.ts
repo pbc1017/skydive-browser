@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import type { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { TabPage } from '../../src/broker/cdp.ts'
+import { TabOpenerError, type TabPage } from '../../src/broker/cdp.ts'
 import { LeaseRequiredError } from '../../src/broker/lock-manager.ts'
 import { parseLine } from '../../src/engine/dsl-parser.ts'
 import type { StreamingProvider } from '../../src/engine/providers.ts'
@@ -12,6 +12,55 @@ import { dynamicFixture } from './daemon-fixture.ts'
 import { engineTabs, fakeRequest, options } from './tab-fixture.ts'
 
 const navigationUrl = 'https://example.org/authorize?secret=123#private'
+
+test('tab_open and DSL expose opener uncertainty without replaying creation', async t => {
+  const open = t.mock.fn(() => {
+    throw new TabOpenerError()
+  })
+  const { request } = await dynamicFixture(t, [], open)
+  for (const res of [
+    await request('/tabs/open', { url: navigationUrl }),
+    await request('/dsl', { dsl: `open beta ${navigationUrl}` }),
+  ]) {
+    assert.equal(res.status, 502)
+    assert.deepEqual(await res.json(), { code: 'TAB_OPENER_FAILED', error: new TabOpenerError().message })
+  }
+  assert.equal(open.mock.callCount(), 2)
+})
+
+test('a timeout after commit waits for readiness without replaying or accepting an old or unreachable page', async t => {
+  for (const mode of ['ready', 'old', 'unreachable', 'slow']) {
+    let current = mode === 'old' ? navigationUrl : 'about:blank'
+    const timeout = Object.assign(new Error(navigationUrl), { name: 'TimeoutError' })
+    const goto = t.mock.fn(async () => {
+      current = navigationUrl
+      throw timeout
+    })
+    const waitForLoadState = t.mock.fn(async () => {
+      if (mode === 'slow') throw timeout
+    })
+    const { request, closed } = await dynamicFixture(t, [], tab => {
+      Object.assign(tab.page, { url: () => current, goto, waitForLoadState })
+      const send = tab.session.send.bind(tab.session)
+      Object.assign(tab.session, {
+        async send(method: string) {
+          if (method === 'Page.getFrameTree')
+            return {
+              frameTree: { frame: { url: current, unreachableUrl: mode === 'unreachable' ? current : undefined } },
+            }
+          if (method === 'DOM.getDocument') return { root: { documentURL: current } }
+          return send(method as 'Page.enable')
+        },
+      })
+    })
+    const res = await request('/tabs/open', { url: navigationUrl, waitUntil: 'load' })
+    assert.equal(res.status, mode === 'ready' ? 200 : 502)
+    assert.doesNotMatch(await res.text(), /secret/)
+    assert.equal(closed.length, mode === 'ready' ? 0 : 1)
+    assert.equal(goto.mock.callCount(), 1)
+    assert.equal(waitForLoadState.mock.callCount(), mode === 'ready' || mode === 'slow' ? 1 : 0)
+  }
+})
 
 function navigationMock(tab: TabPage, outcome: 'commit' | 'recover' | 'blank' | 'timeout' | 'settle') {
   const calls: unknown[] = []

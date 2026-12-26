@@ -24,6 +24,26 @@ async function setup(t: TestContext, fail?: string) {
   return { snapshot, calls, reads, events, page: page as unknown as EventEmitter, post, request, dsl, actions }
 }
 
+test('snapshot: invalid CSS is a sanitized client error; other CDP failures stay broker errors', async t => {
+  const { parent, post, request } = await dynamicFixture(t)
+  await post('/tabs/parent/claim')
+  const send = parent.session.send.bind(parent.session)
+  for (const [message, status] of [
+    ['DOM Error while querying', 400],
+    ['Transport failed', 502],
+  ] as const) {
+    Object.assign(parent.session, {
+      async send(method: string) {
+        if (method === 'DOM.querySelectorAll') throw new Error(`${message}: private`)
+        return send(method as 'Page.enable')
+      },
+    })
+    const res = await request('/tabs/parent/snapshot', { selector: 'button:has-text("private")' })
+    assert.equal(res.status, status)
+    assert.deepEqual(await res.json(), { error: status === 400 ? 'Invalid CSS selector' : 'Broker operation failed' })
+  }
+})
+
 test('snapshot: reuse one AX read across full and empty diff views, including clipped results', async t => {
   const { snapshot, reads, calls } = await setup(t)
   const view = { maxNodes: 1, verbose: true }
