@@ -32,6 +32,7 @@ export interface WsOptions {
 
 export class ResponsesWsSession extends SocketSession<Event> {
   readonly supportsSteer = true
+  lastSendAt?: number
   private warming = false
   private previous?: string
   private current?: string
@@ -73,6 +74,7 @@ export class ResponsesWsSession extends SocketSession<Event> {
   }
 
   private create(input: object[], warmup = false) {
+    if (!warmup) this.lastSendAt = performance.now()
     const tier = serviceTier(this.tier, !this.options.url || this.options.url === 'wss://api.openai.com/v1/responses')
     this.retryInput = tier ? input : undefined
     this.send({
@@ -103,6 +105,7 @@ export class ResponsesWsSession extends SocketSession<Event> {
     const input = responsesInput(this.pending.splice(0))
     if (!this.steerFrom) return this.create(input)
     // Only the server creates the continuation. Bound the wait for its created event.
+    this.lastSendAt = performance.now()
     this.send({ type: 'response.steer', previous_response_id: this.steerFrom, input })
     this.deadline = setTimeout(() => this.fail(new SteerUnavailable()), 2000)
   }

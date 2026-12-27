@@ -399,10 +399,12 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
       // Background tabs can suspend animation frames and page timers.
       const deadline = performance.now() + 350
       for (;;) {
-        await delay(25)
         if (!valid()) return { failure: 'STALE_EPOCH' }
         const result = await wheel.evaluate((handle, expired) => handle.finish(expired), performance.now() >= deadline)
-        if (!result) continue
+        if (!result) {
+          await delay(25)
+          continue
+        }
         effect = result.moved ? 'changed' : 'unchanged'
         if (report) value = { scrolled: result.scrolled, visibleHeadings: result.visibleHeadings.map(safeText) }
         break

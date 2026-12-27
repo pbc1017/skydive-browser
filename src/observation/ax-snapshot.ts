@@ -267,7 +267,15 @@ export async function takeSnapshot(
   epoch: number,
   options: SnapshotOptions = {},
 ): Promise<AxSnapshot> {
-  const { tree, root, summaries } = await readAx(source, options.cache)
+  return snapshotFromAx(await readAx(source, options.cache), registry, epoch, options)
+}
+
+export function snapshotFromAx(
+  { tree, root, summaries }: Awaited<ReturnType<typeof readAx>>,
+  registry: RefRegistry,
+  epoch: number,
+  options: SnapshotOptions,
+): AxSnapshot {
   const url = root?.properties?.find(p => p.name === 'url')?.value.value
   const { scope } = options
   const query = options.query?.trim().toLowerCase()

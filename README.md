@@ -255,6 +255,10 @@ With `url`, `stream_task` and `POST /stream` open one isolated background tab. O
 
 `tab_snapshot` and `POST /tabs/:tabId/snapshot` return `cacheHit`. A matching view can reuse the last AX read for up to 2,500 ms while CDP observation is active. Actions and document, frame or accessibility changes invalidate it. Set `forceRefresh: true` for a fresh read, including when a page may have changed without a CDP event. Set `SKYDIVE_BROWSER_SNAPSHOT_CACHE_TTL_MS` on the daemon to adjust the limit (`0` disables caching). Hits do not extend it.
 
+In `/stream`, a `SHORT` observation binds `c e12`, `f e3 "text"` and `cxy 412 280` to that generation's single tab and epoch. Explicit commands remain valid everywhere. Stream observations can reuse the post-action AX read until invalidated. With `provider: "openai-realtime"`, the operator can send a candidate before requesting the next response; it confirms the candidate only if it still matches the current observation.
+
+`metrics.timings` contains one entry per attempted round. Times are milliseconds; `null` means no text or executable line arrived. AX and screenshot work may overlap across tabs and with generation. `observeMs` includes foreground capture, `effectCheckMs` includes its AX read, and `drainWaitMs` measures the queue work still outstanding at stream end. Do not sum these as sequential latencies.
+
 `stream_task` captures a ruled image when a page has no interactive AX controls, once per document or URL. It crops to a canvas when present. Two missing, obstructed or unchanged `click`, `type`, `select` or `hover` attempts trigger a viewport image on the next turn. Identical images are suppressed per tab.
 
 Request `peek` for a viewport, ref or selector, or `peek_xy x y width height` for a closer crop. Both return JPEGs with viewport and clip geometry. Use the ruler labels directly as **viewport CSS pixels**, even on a scaled crop. Refresh after scrolling and peek again to verify visual changes.

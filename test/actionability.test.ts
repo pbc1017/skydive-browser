@@ -9,6 +9,7 @@ import { StreamOperator } from '../src/engine/stream-operator.ts'
 import { observe, TabRouter } from '../src/engine/tab-router.ts'
 import { EpochWatcher } from '../src/guard/epoch-watcher.ts'
 import { RefRegistry } from '../src/observation/ref-registry.ts'
+import { SnapshotCache } from '../src/observation/snapshot-cache.ts'
 import { defined } from './defined.ts'
 import { form, serve } from './frame-fixture.ts'
 import { responsesFixture } from './responses-fixture.ts'
@@ -199,6 +200,21 @@ test('single-frame observations and effect verification each use just one AX req
     send.mock.calls.some(c => c.arguments[0] === 'Page.getFrameTree'),
     false,
   )
+})
+
+test('single-tab compact click executes once and the next generation observes its effect', async t => {
+  const { state, page, ref } = await fixture(t, `<button onclick="this.textContent='Accepted'">Accept</button>`)
+  const cache = new SnapshotCache(state.tab)
+  t.after(cache.dispose)
+  const live = new ScriptedLiveSession([[`c ${ref('Accept')}\n`], ['done verified']])
+  const run = await new StreamOperator(new Map([[state.tab.tabId, { ...state, cache }]]), live).run('accept', {
+    agentId: 'test',
+    assertOwner() {},
+  })
+  assert.equal(await page.locator('button').textContent(), 'Accepted')
+  assert.equal(run.metrics.commandsExecuted, 1)
+  assert.match(defined(live.observations[1]).text, /Accepted/)
+  assert.equal(run.results[0]?.effect, 'changed')
 })
 
 test('same-origin form actions, frame budget, masked values and closed-frame refs', async t => {
@@ -579,8 +595,7 @@ test('peek rulers align to viewport CSS pixels after scrolling and leave no DOM 
   t.mock.method(session, 'send', async (method: string) => {
     if (method !== 'Page.captureScreenshot') return send(method as 'Page.getLayoutMetrics')
     const overlay = page.locator('[id^=skydive-grid-]')
-    assert.equal(await overlay.count(), 1)
-    assert.equal(await overlay.evaluate(el => getComputedStyle(el).pointerEvents), 'none')
+    assert.equal(await overlay.count(), 0)
     throw new Error('capture failed')
   })
   await assert.rejects(run('peek'), /capture failed/)

@@ -13,6 +13,7 @@ const changes = [
   'Page.frameDetached',
   'Page.lifecycleEvent',
   'Page.loadEventFired',
+  'Page.frameResized',
   'Page.domContentEventFired',
   'Accessibility.nodesUpdated',
   'Accessibility.loadComplete',
@@ -36,6 +37,26 @@ export class SnapshotCache {
   private readonly sessions = new Map<CDPSession, () => void>()
   private readonly documents = new Map<CDPSession, number>()
   private stopped = false
+  documentRevision = 0
+  private painting?: Promise<boolean>
+  paintRevision = 0
+  private paint = () => {
+    this.paintRevision++
+  }
+
+  async watchPaint() {
+    if (this.stopped) return
+    const session = this.tab.session
+    if (!this.painting) {
+      session.on('LayerTree.layerPainted', this.paint)
+      session.on('LayerTree.layerTreeDidChange', this.paint)
+      this.painting = session.send('LayerTree.enable').then(
+        () => true,
+        () => false,
+      )
+    }
+    if (await this.painting) return this.paintRevision
+  }
   private generation = 0
   private entry?: { key: string; snapshot: AxSnapshot; expires: number }
 
@@ -58,6 +79,7 @@ export class SnapshotCache {
   }
 
   resetDocuments = () => {
+    this.documentRevision++
     this.invalidate()
     // DSL navigation and visual inspection can reset the session's DOM mirror.
     this.documents.clear()
@@ -66,6 +88,12 @@ export class SnapshotCache {
   dispose = () => {
     if (this.stopped) return
     this.stopped = true
+    if (this.painting) {
+      const session = this.tab.session
+      session.off('LayerTree.layerPainted', this.paint)
+      session.off('LayerTree.layerTreeDidChange', this.paint)
+      void session.send('LayerTree.disable').catch(() => {})
+    }
     this.resetDocuments()
     const { page } = this.tab
     page.off('frameattached', this.resetDocuments)
@@ -89,6 +117,7 @@ export class SnapshotCache {
       this.sessions.delete(session)
     }
     const remove = () => {
+      session.off('DOM.documentUpdated', this.replaced)
       session.off('close', close)
       for (const event of changes) session.off(event, this.invalidate)
       for (const event of structural) session.off(event, reset)
@@ -98,6 +127,7 @@ export class SnapshotCache {
       if (!main || this.tab.downloadSource !== 'page') void session.send('Page.disable').catch(() => {})
     }
     this.sessions.set(session, remove)
+    session.on('DOM.documentUpdated', this.replaced)
     session.once('close', close)
     for (const event of changes) session.on(event, this.invalidate)
     for (const event of structural) session.on(event, reset)
@@ -106,6 +136,23 @@ export class SnapshotCache {
 
   get rootId() {
     return this.documents.get(this.tab.session)
+  }
+
+  private replaced = () => {
+    this.documentRevision++
+  }
+
+  get active() {
+    return !this.stopped
+  }
+
+  // A partial DOM mirror (also during document replacement) cannot certify reuse.
+  get revision() {
+    return !this.stopped && this.rootId !== undefined ? this.generation : undefined
+  }
+
+  get lifetimeMs() {
+    return this.ttl
   }
 
   watch = async (session: CDPSession) => {

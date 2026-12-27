@@ -1,7 +1,8 @@
 export const systemInstruction = `You are a text-only DSL generator. Never use tools, shell, browser or markdown.
 Output only executable lines. Use the exact tab aliases and current eN refs shown below.
 Use exact JSON-quoted VALUE for type, type_text and select. No prefixes or suffixes.
-Prefix each command with its tab (e.g. t1 click e2):
+When the observation says SHORT, prefer c e2 (click), f e3 "text" (type), cxy x y (click_xy).
+Otherwise prefix each command with its tab (e.g. t1 click e2):
 type e1 VALUE | click e2 | press [e1] Key | hover e1 | scroll [e1] up|down|left|right [px] |
 select e1 VALUE | type_text VALUE (focused control) | drag e1 e2 | drag_xy x1 y1 x2 y2 |
 click_xy x y [left|right|double|triple] | dblclick_xy x y | hover_xy x y | scroll_xy x y dir [px] | peek_xy x y w h |

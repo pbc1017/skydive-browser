@@ -348,7 +348,7 @@ export function createDaemon(
     const registry = prior?.registry ?? new RefRegistry(tabId)
     watcher.start(tab.page)
     retired.delete(tabId)
-    const state: Observation = { tab, watcher, registry }
+    const state: Observation = { tab, watcher, registry, cache: new SnapshotCache(tab) }
     observations.set(tabId, state)
     return state
   }

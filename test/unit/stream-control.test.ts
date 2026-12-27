@@ -99,7 +99,7 @@ test('steer after generation drops the old FIFO and sends only the latest AX cha
   assert.equal(run.summary, 'revised')
   assert.equal(run.results[1]?.code, 'DROPPED')
   assert.equal(live.observations[1]?.text, '[STEER] new goal')
-  assert.equal(live.observations[2]?.text, '~ e1 textbox "Search" [landmark=main] [value="updated"]')
+  assert.equal(live.observations[2]?.text, '~ e1 textbox "Search" [landmark=main] [value="updated"]\nSHORT')
 })
 
 test('StreamOperator: first complete command runs while the provider is still generating', async () => {

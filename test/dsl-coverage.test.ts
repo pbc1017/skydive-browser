@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
+import sharp from 'sharp'
 import type { TabPage } from '../src/broker/cdp.ts'
 import { LineParser, parseLine } from '../src/engine/dsl-parser.ts'
 import { ScriptedLiveSession } from '../src/engine/live-session.ts'
@@ -271,7 +272,13 @@ async function fixture(first = new Control(), second = new Control()) {
           return { model: { border: [10, 10, 50, 10, 50, 30, 10, 30] } }
         case 'Page.captureScreenshot':
           screenshots.push(params)
-          return { data: 'YWJj' }
+          return {
+            data: (
+              await sharp({ create: { width: 80, height: 60, channels: 3, background: 'white' } })
+                .jpeg()
+                .toBuffer()
+            ).toString('base64'),
+          }
         case 'Accessibility.getFullAXTree':
           return {
             nodes: controls.map((c, i) => ({
@@ -600,7 +607,7 @@ test('live peek and peek_xy stop the batch and send the matching coordinate head
     assert.deepEqual(mouse, [])
     assert.equal(defined(live.observations[0]).image, undefined)
     assert.equal(defined(live.observations[1]).text.split('\n').at(-1), `[PEEK t1 viewport=800x600 clip=${clip}]`)
-    assert.equal(defined(live.observations[1]).image, 'data:image/jpeg;base64,YWJj')
+    assert.match(defined(defined(live.observations[1]).image), /^data:image\/jpeg;base64,\/9j\//)
   }
 })
 

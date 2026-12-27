@@ -191,6 +191,9 @@ export class AutoSession implements LiveSession {
   get supportsSteer() {
     return this.active.supportsSteer
   }
+  get lastSendAt() {
+    return this.active.lastSendAt
+  }
   get canFallback() {
     return this.active === this.tiers.ws || (!!this.tiers.opencode && this.active !== this.tiers.opencode)
   }
