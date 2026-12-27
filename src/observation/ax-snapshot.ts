@@ -69,8 +69,13 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
     )
       role = 'textbox'
     const focused = node.properties?.some(p => p.name === 'focused' && String(p.value.value) === 'true')
-    if (!interactive.has(role) && !(display.has(role) && node.name?.value) && !(focused && role !== 'RootWebArea'))
-      continue
+    // Chromium leaves paragraph names empty; a result frame often reports its
+    // output as a single StaticText child. Keep it separate from editor text.
+    const child = frameHint && role === 'paragraph' && node.childIds?.length === 1 && byId.get(node.childIds[0] ?? '')
+    const name =
+      node.name?.value ||
+      (child && !child.ignored && !password(child) && child.role?.value === 'StaticText' && child.name?.value)
+    if (!interactive.has(role) && !(display.has(role) && name) && !(focused && role !== 'RootWebArea')) continue
     let inLayer = layers.has(role)
     let frameId = frameHint ? defaultFrameId : node.frameId
     let landmark = ''
@@ -88,7 +93,7 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
     }
     const summary: AxNodeSummary = {
       role,
-      name: safeText(String(node.name?.value ?? '')),
+      name: safeText(String(name || '')),
       backendNodeId: node.backendDOMNodeId,
       frameId: frameId ?? defaultFrameId,
       landmark,
@@ -200,7 +205,7 @@ export async function scopeIds(session: CDPSession, selector: string, rootId?: n
 
 export async function readAx(
   source: TabPage | CDPSession,
-  observer?: SnapshotCache,
+  observer?: Pick<SnapshotCache, 'watch' | 'invalidate'>,
 ): Promise<{
   tree: AxNode[]
   root: AxNode | undefined

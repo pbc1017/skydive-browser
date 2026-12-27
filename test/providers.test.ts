@@ -111,7 +111,7 @@ test('Responses SSE: default priority, overrides and a single untiered retry acr
   }
   assert.deepEqual(
     requests.map(r => r.service_tier),
-    ['priority', undefined, undefined, 'auto', 'flex', 'priority', undefined, undefined],
+    ['priority', undefined, 'default', 'auto', 'flex', 'priority', undefined, undefined],
   )
   assert.deepEqual(requests[5]?.input, requests[6]?.input)
 })

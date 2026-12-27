@@ -19,6 +19,7 @@ function fixture() {
   Object.assign(session, {
     async send(method: string) {
       if (method.endsWith('.enable') || method.endsWith('.disable')) return {}
+      assert.notEqual(method, 'DOM.getDocument', 'stream AX must not build a full DOM mirror')
       if (method === 'Accessibility.getFullAXTree') {
         reads++
         if (invalidateDuringRead) events.emit('DOM.documentUpdated')

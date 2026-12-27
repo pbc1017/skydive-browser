@@ -348,22 +348,24 @@ export class StreamOperator {
         validBinding: (state, cmd) =>
           !(parser instanceof ModelLines && parser.implicit.has(cmd)) ||
           (this.tabs.size === 1 && state.cache?.documentRevision === boundDocument),
-        onPrepared: state => {
-          if (!live?.stageObservation || this.tabs.size !== 1 || signal.aborted) return
-          const entry = pipeline.current(state)
-          if (!entry) return
-          discardPush()
-          const id = randomUUID().replaceAll('-', '')
-          const snapshot = snapshotFromAx(entry.ax, state.registry.preview(), entry.epoch, opts)
-          const text = snapshot.text.replaceAll(`TAB ${state.tab.tabId} `, `TAB ${alias(state.tab.tabId)} `)
-          const frame = pipeline.pixels(state)
-          const header = frame ? `\n${cropHeader(alias(state.tab.tabId), frame.geometry)}` : ''
-          const candidate = `[Candidate ${id}, use only if confirmed]\n${text}${header}`
-          live.stageObservation(id, candidate, frame?.image)
-          metrics.inputBytes += Buffer.byteLength(candidate)
-          timing.prepushSent++
-          pushed = { id, state, entry, text, imageHash: frame && imageHash(frame.image) }
-        },
+        onPrepared: !live?.stageObservation
+          ? undefined
+          : state => {
+              if (!live?.stageObservation || this.tabs.size !== 1 || signal.aborted) return
+              const entry = pipeline.current(state)
+              if (!entry) return
+              discardPush()
+              const id = randomUUID().replaceAll('-', '')
+              const snapshot = snapshotFromAx(entry.ax, state.registry.preview(), entry.epoch, opts)
+              const text = snapshot.text.replaceAll(`TAB ${state.tab.tabId} `, `TAB ${alias(state.tab.tabId)} `)
+              const frame = pipeline.pixels(state)
+              const header = frame ? `\n${cropHeader(alias(state.tab.tabId), frame.geometry)}` : ''
+              const candidate = `[Candidate ${id}, use only if confirmed]\n${text}${header}`
+              live.stageObservation(id, candidate, frame?.image)
+              metrics.inputBytes += Buffer.byteLength(candidate)
+              timing.prepushSent++
+              pushed = { id, state, entry, text, imageHash: frame && imageHash(frame.image) }
+            },
         peekHashes: direct ? undefined : peekHashes,
         delivered: direct ? undefined : id => views.get(id)?.delivered,
         blockedCommand: direct ? undefined : (id, cmd) => loops.blocked(id, cmd, priorActions),
@@ -460,9 +462,13 @@ export class StreamOperator {
               const text = viewState.stage(current)
               const page = JSON.stringify([current.documentId, current.url])
               const stalled = loops.stalled(id)
+              const namedFrameTarget = current.nodes.some(
+                n => n.frameHint && n.role === 'button' && n.name && goal.includes(n.name),
+              )
               const visual =
                 live &&
                 visualPages.get(id) !== page &&
+                (!namedFrameTarget || current.hasCanvas) &&
                 (current.hasCanvasOrEmptyInteractive || (first && (await hasVisualPanel(state.tab).catch(() => false))))
               const hasPeek = crop?.tabId === id && crop.epoch === current.epoch
               if (live && (visual || stalled || verifyPixels.has(id)) && !hasPeek) {
@@ -495,7 +501,11 @@ export class StreamOperator {
                 before && before.epoch === current.epoch && this.tabs.size === 1 && !hint
                   ? view
                   : `${alias(id)}@v${current.epoch}${hint}\n${view}`
-              const short = watched.length === 1 && parser instanceof ModelLines
+              // Unrelated ad/preview frames may navigate while the model is
+              // generating. Frame-scoped refs use their exact renderer identity;
+              // don't bind them to the whole tab's shorthand document revision.
+              const short =
+                watched.length === 1 && parser instanceof ModelLines && (state.tab.page.frames?.().length ?? 1) === 1
               if (short) {
                 parser.binding = `${alias(id)}@v${current.epoch}`
                 boundDocument = documentRevision

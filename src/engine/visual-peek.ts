@@ -38,6 +38,10 @@ export async function capture(tab: TabPage, selector?: string, ref?: Pick<Signed
   return (await captureFrame(tab, { selector, ref })).image
 }
 
+// Keep only the last ruler, never page pixels. Viewport captures typically
+// have identical geometry across turns, even when the page changes entirely.
+let lastRuler: { svg: string; pixels: Promise<Buffer> } | undefined
+
 // Rasterize the ruler in screenshot space, preserving viewport CSS labels.
 async function ruledImage(
   data: string,
@@ -70,9 +74,17 @@ async function ruledImage(
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${clip.x} ${clip.y} ${clip.width} ${clip.height}" preserveAspectRatio="none">
     <path d="${grid}" stroke="white" stroke-width="3" opacity=".32"/><path d="${grid}" stroke="#102030" opacity=".65"/>
     <g font-family="monospace" font-size="${font}" font-weight="bold" fill="#102030" stroke="white" stroke-width=".5">${labels.join('')}</g></svg>`
+  if (lastRuler?.svg !== svg) lastRuler = { svg, pixels: sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer() }
+  const [rgb, rgba] = await Promise.all([input.removeAlpha().toColourspace('srgb').raw().toBuffer(), lastRuler.pixels])
+  // Most of the ruler is transparent. Blend only its ink, avoiding a
+  // full-frame conversion to and from a four-channel composite surface.
+  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+    const alpha = rgba[i + 3] ?? 0
+    if (!alpha) continue
+    for (let c = 0; c < 3; c++) rgb[j + c] = ((rgb[j + c] ?? 0) * (255 - alpha) + (rgba[i + c] ?? 0) * alpha) / 255
+  }
   return (
-    await input
-      .composite([{ input: Buffer.from(svg) }])
+    await sharp(rgb, { raw: { width, height, channels: 3 } })
       .jpeg({ quality })
       .toBuffer()
   ).toString('base64')
@@ -132,13 +144,15 @@ export async function captureFrame(
   if (width <= 0 || height <= 0) throw new InvalidPeekTarget()
   const clip = { x, y, width, height }
   const overview = !rect && !target && !ref && !selector
-  const scale = Math.min(rect ? 2 : 1, (overview ? 960 : 1280) / Math.max(width, height))
+  const longEdge = overview ? (visibleOnly ? 768 : 960) : visibleOnly ? 960 : 1280
+  const scale = Math.min(rect ? 2 : 1, longEdge / Math.max(width, height))
   const step = rect && Math.max(width, height) <= 500 ? 50 : 100
-  const quality = overview ? 65 : rect ? 90 : 80
+  const quality = overview ? 65 : rect ? 90 : visibleOnly ? 72 : 80
   const dpr = await tab.page.evaluate(() => window.devicePixelRatio)
   // CDP screenshots use page offsets; rulers and mouse events use viewport CSS pixels.
   const { data } = await session.send('Page.captureScreenshot', {
     format: 'jpeg',
+    optimizeForSpeed: true,
     quality,
     captureBeyondViewport: true,
     clip: { x: viewport.pageX + x, y: viewport.pageY + y, width, height, scale: scale / dpr },

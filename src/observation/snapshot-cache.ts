@@ -146,6 +146,19 @@ export class SnapshotCache {
     return !this.stopped
   }
 
+  get streamRevision() {
+    return this.active ? this.generation : undefined
+  }
+
+  watchEvents = async (session: CDPSession) => {
+    if (this.stopped || this.sessions.has(session)) return
+    try {
+      await this.subscribe(session)
+    } catch {
+      this.dispose()
+    }
+  }
+
   // A partial DOM mirror (also during document replacement) cannot certify reuse.
   get revision() {
     return !this.stopped && this.rootId !== undefined ? this.generation : undefined

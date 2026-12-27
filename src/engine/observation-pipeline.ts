@@ -44,7 +44,7 @@ export class ObservationPipeline {
     if (
       entry &&
       entry.epoch === state.watcher.epoch &&
-      entry.revision === state.cache?.revision &&
+      entry.revision === state.cache?.streamRevision &&
       performance.now() < entry.expires
     )
       return entry
@@ -60,12 +60,12 @@ export class ObservationPipeline {
     const start = performance.now()
     try {
       const { cache, tab, watcher } = state
-      await cache?.watch(tab.session)
-      const revision = cache?.revision
+      await cache?.watchEvents(tab.session)
+      const revision = cache?.streamRevision
       const epoch = watcher.epoch
-      const ax = await readAx(tab, cache)
-      if (cache && revision !== undefined && revision === cache.revision && epoch === watcher.epoch)
-        this.entries.set(state, { ax, epoch, revision, expires: start + cache.lifetimeMs })
+      const ax = await readAx(tab, cache && { watch: cache.watchEvents, invalidate: cache.invalidate })
+      if (cache && revision !== undefined && revision === cache.streamRevision && epoch === watcher.epoch)
+        this.entries.set(state, { ax, epoch, revision, expires: performance.now() + Math.min(125, cache.lifetimeMs) })
       return ax
     } finally {
       timing.axMs += performance.now() - start

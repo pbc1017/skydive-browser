@@ -229,6 +229,7 @@ export class TabRouter {
       const fast = this.options.fast
       if (
         fast &&
+        this.options.onPrepared &&
         this.latest.get(id) === command &&
         state.cache?.active &&
         !result.code &&

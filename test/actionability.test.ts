@@ -889,6 +889,22 @@ test('DOM: a matching definition is available on demand without sending pixels o
   assert.match(defined(live.observations[1]).text, /Example: Read this entry\..*\n.*\(no change\)/s)
 })
 
+test('a named iframe button and its changed paragraph complete in two text observations', async t => {
+  const { state, ref } = await fixture(
+    t,
+    `<iframe width=700 height=500 srcdoc="<p>Before</p><button onclick=&quot;document.querySelector('p').textContent='After'&quot;>Change</button>"></iframe>`,
+  )
+  const live = new ScriptedLiveSession([[`t1 click ${ref('Change')}`], ['done After']])
+  const result = await new StreamOperator(new Map([['test', state]]), live).run('Click Change', {
+    agentId: 'test',
+    assertOwner() {},
+  })
+  assert.equal(result.metrics.commandsExecuted, 1)
+  assert.equal(live.observations.length, 2)
+  assert.match(defined(live.observations[1]).text, /paragraph "After"/)
+  assert.ok(live.observations.every(o => !o.image))
+})
+
 test('Large cross-origin and SVG panels get a first frame beside named AX controls', async t => {
   const child = (await serve(t, '<button>Go</button>')).replace('127.0.0.1', 'localhost')
   const origin = await serve(t, '')

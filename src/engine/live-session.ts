@@ -562,7 +562,7 @@ let tierDisabled = false
 export function serviceTier(value: string | undefined, official: boolean) {
   if (tierDisabled) return
   const tier = value ?? (official ? 'priority' : undefined)
-  if (tier === 'priority' || tier === 'auto' || tier === 'flex') return tier
+  if (tier === 'priority' || tier === 'auto' || tier === 'flex' || tier === 'default') return tier
 }
 
 // Only call for rejected tiered requests before any output has been delivered.
