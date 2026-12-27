@@ -64,7 +64,7 @@ class Discovery {
     return result
   }
 
-  async local(parent: Target, frame: Frame, index: number) {
+  async local(parent: Target, index: number) {
     const stack = [await this.root(parent.session)]
     for (let entry = stack.pop(); entry; entry = stack.pop()) {
       const children = entry.childFrames ?? []
@@ -72,9 +72,9 @@ class Discovery {
         stack.push(...children)
         continue
       }
-      const matches = children.filter(c => c.frame.url + (c.frame.urlFragment ?? '') === frame.url())
-      if (matches.length === 1) return matches[0]?.frame.id
-      const candidates = matches.length ? matches : children
+      // document.write can leave Playwright at about:blank while CDP reports
+      // the writer's URL. Even a unique URL match can be a different sibling.
+      const candidates = children
       for (let i = 0; i < candidates.length; i += maxFrames) {
         const batch = candidates.slice(i, i + maxFrames)
         const indices = await Promise.all(
@@ -156,7 +156,7 @@ export class FrameSessions {
       const session = own ?? parent.session
       let adopted = false
       try {
-        const id = own ? (await discovery.root(own)).frame.id : await discovery.local(parent, frame, index)
+        const id = own ? (await discovery.root(own)).frame.id : await discovery.local(parent, index)
         if (!id || !active() || (parent.key !== this.mainId && !this.targets.has(parent.key))) return
         // A frame can retain its CDP id across a renderer swap that reuses node ids.
         const key = `${id}.${++this.generation}`

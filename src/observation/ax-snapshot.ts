@@ -7,6 +7,7 @@ import type { RefRegistry } from './ref-registry.ts'
 import type { SnapshotCache } from './snapshot-cache.ts'
 
 export interface SnapshotOptions {
+  goal?: string
   scope?: ReadonlySet<number>
   query?: string
   maxNodes?: number
@@ -69,7 +70,16 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
     )
       role = 'textbox'
     const focused = node.properties?.some(p => p.name === 'focused' && String(p.value.value) === 'true')
-    if (!interactive.has(role) && !(display.has(role) && node.name?.value) && !(focused && role !== 'RootWebArea'))
+    // Chromium leaves paragraph names empty; a result frame often reports its
+    // output as a single StaticText child. Keep it separate from editor text.
+    const child = frameHint && role === 'paragraph' && node.childIds?.length === 1 && byId.get(node.childIds[0] ?? '')
+    const name =
+      node.name?.value ||
+      (child && !child.ignored && !password(child) && child.role?.value === 'StaticText' && child.name?.value)
+    // Small graphical panels often expose popups only as StaticText in a
+    // named region. Deliver that text with the controls and their AX diff.
+    const panelText = nodes.length <= 512 && role === 'StaticText' && !!name
+    if (!panelText && !interactive.has(role) && !(display.has(role) && name) && !(focused && role !== 'RootWebArea'))
       continue
     let inLayer = layers.has(role)
     let frameId = frameHint ? defaultFrameId : node.frameId
@@ -77,6 +87,11 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
     let parent = node.parentId && byId.get(node.parentId)
     while (parent) {
       if (password(parent)) continue next
+      if (
+        panelText &&
+        (interactive.has(String(parent.role?.value)) || parent.properties?.some(p => p.name === 'editable'))
+      )
+        continue next
       frameId ??= parent.frameId
       const kind = String(parent.role?.value ?? '')
       if (!parent.ignored && layers.has(kind)) inLayer = true
@@ -86,9 +101,10 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
       }
       parent = parent.parentId && byId.get(parent.parentId)
     }
+    if (panelText && !landmark.startsWith('region:')) continue
     const summary: AxNodeSummary = {
       role,
-      name: safeText(String(node.name?.value ?? '')),
+      name: safeText(String(name || '')),
       backendNodeId: node.backendDOMNodeId,
       frameId: frameId ?? defaultFrameId,
       landmark,
@@ -134,11 +150,14 @@ export function hiddenLine(count: number) {
 
 function budget(nodes: SignedRef[], options: SnapshotOptions) {
   const prior = options.previous?.full
+  const limitNodes = options.maxNodes ?? 150
+  const goal = nodes.length > limitNodes ? options.goal?.toLowerCase() : undefined
   function priority(node: SignedRef) {
     const control = interactive.has(node.role)
     // An outer popover can mark the entire dashboard inLayer. Prefer the
     // explicit foreground landmark even when region controls also have that flag.
     if (control && layers.has(node.landmark.split(':', 1)[0] ?? '')) return -1
+    if (control && node.name.length >= 3 && goal?.includes(node.name.toLowerCase())) return 0
     if (control && node.inLayer) return 0
     if (node.focused) return 1
     const old = prior?.get(node.ref)
@@ -147,7 +166,6 @@ function budget(nodes: SignedRef[], options: SnapshotOptions) {
   }
   const limit = options.maxLabelChars ?? 80
   const clip = (s: string) => (s.length <= limit ? s : Array.from(s).slice(0, limit).join(''))
-  const limitNodes = options.maxNodes ?? 150
   const counts = nodes.length > limitNodes && nodes.some(n => n.frameHint) ? new Map<string, number>() : undefined
   return nodes
     .map(node => {
@@ -200,17 +218,19 @@ export async function scopeIds(session: CDPSession, selector: string, rootId?: n
 
 export async function readAx(
   source: TabPage | CDPSession,
-  observer?: SnapshotCache,
+  observer?: Pick<SnapshotCache, 'watch' | 'invalidate'>,
 ): Promise<{
   tree: AxNode[]
   root: AxNode | undefined
   summaries: AxNodeSummary[]
+  canvas?: AxNode
 }> {
   const session = 'session' in source ? source.session : source
   const { nodes: tree } = await session.send('Accessibility.getFullAXTree')
   const root = tree.find(n => n.role?.value === 'RootWebArea')
   const summaries = summarizeTree(tree, root?.frameId ?? '')
-  const result = { tree, root, summaries }
+  const isCanvas = (n: AxNode) => !n.ignored && n.role?.value === 'Canvas'
+  const result = { tree, root, summaries, canvas: tree.find(isCanvas) }
   if (!('session' in source) || !root?.frameId) return result
   const frames = source.page.frames?.()
   if (!frames || frames.length <= 1) return result
@@ -227,14 +247,22 @@ export async function readAx(
       const ax = await session.send('Accessibility.getFullAXTree', { frameId: id }).catch(() => undefined)
       if (!ax || !cache.get(key)) {
         observer?.invalidate()
-        return []
+        return
       }
       const url = URL.parse(frame.url())
       const frameHint = url && /^https?:$/.test(url.protocol) ? url.hostname : 'embedded'
-      return summarizeTree(ax.nodes, key, frameHint)
+      return {
+        summaries: summarizeTree(ax.nodes, key, frameHint),
+        // Only local frames share the main session's backend IDs and viewport.
+        canvas: session === source.session ? ax.nodes.find(isCanvas) : undefined,
+      }
     }),
   )
-  for (const group of groups) for (const node of group) summaries.push(node)
+  for (const group of groups) {
+    if (!group) continue
+    result.canvas ??= group.canvas
+    for (const node of group.summaries) summaries.push(node)
+  }
   return result
 }
 
@@ -267,7 +295,15 @@ export async function takeSnapshot(
   epoch: number,
   options: SnapshotOptions = {},
 ): Promise<AxSnapshot> {
-  const { tree, root, summaries } = await readAx(source, options.cache)
+  return snapshotFromAx(await readAx(source, options.cache), registry, epoch, options)
+}
+
+export function snapshotFromAx(
+  { tree, root, summaries, canvas }: Awaited<ReturnType<typeof readAx>>,
+  registry: RefRegistry,
+  epoch: number,
+  options: SnapshotOptions,
+): AxSnapshot {
   const url = root?.properties?.find(p => p.name === 'url')?.value.value
   const { scope } = options
   const query = options.query?.trim().toLowerCase()
@@ -280,7 +316,6 @@ export async function takeSnapshot(
   const nodes = budget(matched, options)
   const hidden = matched.length - nodes.length
   const meta = { tabId: registry.tabId, epoch, url: safeUrl(String(url ?? '')) }
-  const canvas = tree.find(n => !n.ignored && String(n.role?.value).toLowerCase() === 'canvas')
   const controls = all.filter(n => interactive.has(n.role))
   // Unlabelled decorative links alone don't make a rich DOM page visual-only.
   const hasCanvasOrEmptyInteractive =

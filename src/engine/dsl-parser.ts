@@ -284,6 +284,8 @@ export class LineParser {
 // Only model responses allow fences, wrapped JS and summary continuations.
 // Direct batches keep the strict one-command-per-line grammar above.
 export class ModelLines {
+  binding?: string
+  readonly implicit = new WeakSet<Instruction>()
   private tail = ''
   private fenced = false
   private content = false
@@ -304,7 +306,7 @@ export class ModelLines {
   private *parse(lines: string): Generator<Instruction> {
     for (const raw of lines.split('\n')) {
       if (raw.length > 65536) throw new SyntaxError('DSL line too long')
-      const line = raw.trim()
+      let line = raw.trim()
       if (!line || this.commentary) continue
       if (/^```[\w-]*$/.test(line)) {
         this.fenced = true
@@ -315,6 +317,11 @@ export class ModelLines {
         continue
       }
       const done = /^done(?:\s*:|\s|$)/i.exec(line)
+      const short = /^(c|f|cxy)(?=\s|$)/.exec(line)
+      if (short && this.binding) {
+        const action = short[1] === 'c' ? 'click' : short[1] === 'f' ? 'type' : 'click_xy'
+        line = `${this.binding} ${action}${line.slice(short[0].length)}`
+      }
       const boundary = !!done || /^(?:t\d+(?:@v\d+)?|open)(?:\s|$)/.test(line)
       if (this.pendingEval) {
         // Wait for a wrapped expression, a chained method, or the value after
@@ -331,6 +338,7 @@ export class ModelLines {
       } else {
         try {
           command = done ? { action: 'done', summary: line.slice(done[0].length).trimStart() } : parseLine(line)
+          if (short && this.binding) this.implicit.add(command)
         } catch (error) {
           // A prose suffix ends the batch. Never resume executing lines after it.
           if (!this.content || boundary || !(error instanceof SyntaxError)) throw error

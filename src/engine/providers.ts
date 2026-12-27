@@ -67,6 +67,7 @@ function wsOptions(env: NodeJS.ProcessEnv, model?: string) {
     apiKey: env.OPENAI_API_KEY,
     model: model ?? env.OPENAI_RESPONSES_MODEL ?? DEFAULT_RESPONSES_MODEL,
     warmup: env.SKYDIVE_WS_WARMUP === '1',
+    maxOutputTokens: env.SKYDIVE_MAX_OUTPUT_TOKENS,
     serviceTier: env.SKYDIVE_SERVICE_TIER,
   }
 }
@@ -114,6 +115,7 @@ export class ResponsesWsPool {
     const old = idle.options
     if (
       old.apiKey === options.apiKey &&
+      old.maxOutputTokens === options.maxOutputTokens &&
       old.model === options.model &&
       old.warmup === options.warmup &&
       old.serviceTier === options.serviceTier
@@ -146,6 +148,7 @@ export function liveProvider(
       return new AutoSession({ primary: name && { name, session: liveProvider(name, model, server, env) }, opencode })
     const options = {
       model: model ?? env.OPENAI_RESPONSES_MODEL,
+      maxOutputTokens: env.SKYDIVE_MAX_OUTPUT_TOKENS,
       apiKey: env.OPENAI_API_KEY,
       serviceTier: env.SKYDIVE_SERVICE_TIER,
     }
@@ -190,6 +193,9 @@ export class AutoSession implements LiveSession {
   }
   get supportsSteer() {
     return this.active.supportsSteer
+  }
+  get lastSendAt() {
+    return this.active.lastSendAt
   }
   get canFallback() {
     return this.active === this.tiers.ws || (!!this.tiers.opencode && this.active !== this.tiers.opencode)

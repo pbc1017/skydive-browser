@@ -13,6 +13,9 @@ export function openCodeModel(env = process.env) {
 }
 
 export interface LiveSession {
+  stageObservation?(id: string, text: string, image?: string): void
+  discardObservation?(id: string): void
+  readonly lastSendAt?: number
   // Message-based sessions supply the system prompt and retain only completed pairs.
   readonly usesMessageHistory?: boolean
   readonly supportsSteer?: boolean
@@ -450,6 +453,7 @@ interface RealtimeMessage {
 }
 
 export class OpenAIRealtimeLiveSession extends SocketSession<RealtimeMessage> {
+  lastSendAt?: number
   private responseID?: string
   private retired = new Set<string>()
   private ga = false
@@ -514,9 +518,19 @@ export class OpenAIRealtimeLiveSession extends SocketSession<RealtimeMessage> {
     }
   }
   override async pushObservation(text: string, image?: string) {
+    this.item(text, image)
+  }
+  stageObservation(id: string, text: string, image?: string) {
+    this.item(text, image, id)
+  }
+  discardObservation(id: string) {
+    this.send({ type: 'conversation.item.delete', item_id: id })
+  }
+  private item(text: string, image?: string, id?: string) {
     this.send({
       type: 'conversation.item.create',
       item: {
+        id,
         type: 'message',
         role: 'user',
         content: [{ type: 'input_text', text }, ...(image ? [{ type: 'input_image', image_url: image }] : [])],
@@ -525,6 +539,7 @@ export class OpenAIRealtimeLiveSession extends SocketSession<RealtimeMessage> {
   }
   protected async generate() {
     this.responseID = undefined
+    this.lastSendAt = performance.now()
     this.send({
       type: 'response.create',
       response: this.ga ? { output_modalities: ['text'] } : { modalities: ['text'] },
@@ -547,7 +562,7 @@ let tierDisabled = false
 export function serviceTier(value: string | undefined, official: boolean) {
   if (tierDisabled) return
   const tier = value ?? (official ? 'priority' : undefined)
-  if (tier === 'priority' || tier === 'auto' || tier === 'flex') return tier
+  if (tier === 'priority' || tier === 'auto' || tier === 'flex' || tier === 'default') return tier
 }
 
 // Only call for rejected tiered requests before any output has been delivered.
@@ -557,7 +572,13 @@ export function rejectTier(status: unknown, error: unknown) {
   return true
 }
 
+export function responsesTokenLimit(value = process.env.SKYDIVE_MAX_OUTPUT_TOKENS) {
+  const limit = Number(value)
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : 1024
+}
+
 interface ResponsesOptions {
+  maxOutputTokens?: string
   apiKey?: string
   model?: string
   baseUrl?: string
@@ -612,6 +633,7 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
         body: JSON.stringify({
           model: this.options.model ?? process.env.OPENAI_RESPONSES_MODEL ?? DEFAULT_RESPONSES_MODEL,
           service_tier: tier,
+          max_output_tokens: responsesTokenLimit(this.options.maxOutputTokens),
           input,
           stream: true,
           previous_response_id: this.previous,

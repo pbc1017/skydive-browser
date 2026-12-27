@@ -29,6 +29,7 @@ test('Responses WS: default sends rules with AX and chains only completed respon
   assert.equal(mock.requests.length, 2)
   const [first, next] = mock.requests
   assert.equal(first?.generate, undefined)
+  assert.equal(first?.max_output_tokens, 1024)
   assert.equal(first?.previous_response_id, undefined)
   assert.deepEqual(first?.input[0], { role: 'developer', content: systemInstruction })
   assert.match(JSON.stringify(first?.input[1]), /Task: measure.*e1 textbox/)
@@ -38,6 +39,37 @@ test('Responses WS: default sends rules with AX and chains only completed respon
     ['user'],
   )
   assert.match(JSON.stringify(next?.input), /check_layout.*\(no change\)/)
+})
+
+test('Responses WS: report length and resume from the last completed response', async t => {
+  const usage = { output_tokens: 512 }
+  const mock = await responsesFixture(
+    t,
+    (_req, send, id) => {
+      if (id !== 'r2') return 'done ok'
+      send({ type: 'response.created', response: { id } })
+      send({ type: 'response.output_text.delta', delta: 'done partial' })
+      send({
+        type: 'response.incomplete',
+        response: { id, usage, incomplete_details: { reason: 'max_output_tokens' } },
+      })
+    },
+    { maxOutputTokens: '512' },
+  )
+  await mock.ws.connect()
+  for (const reason of ['completed', 'length', 'completed']) {
+    await mock.ws.pushObservation('inspect')
+    const chunks = []
+    for await (const chunk of mock.ws.streamResponse()) chunks.push(chunk)
+    assert.equal(chunks.at(-1)?.finishReason, reason)
+  }
+  assert.deepEqual(mock.ws.stats.tokens, [usage])
+  assert.ok(mock.requests.every(r => r.max_output_tokens === 512))
+  assert.deepEqual(
+    mock.requests.map(r => r.previous_response_id),
+    [undefined, 'r1', 'r1'],
+  )
+  await mock.ws.close()
 })
 
 test('Responses WS: three completed responses with invalid DSL exhaust the turn budget without reconnecting', async t => {

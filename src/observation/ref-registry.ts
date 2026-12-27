@@ -25,6 +25,13 @@ export class RefRegistry {
     return registry
   }
 
+  preview() {
+    const copy = this.successor()
+    for (const [key, node] of this.byId) copy.byId.set(key, node)
+    for (const [key, node] of this.byRef) copy.byRef.set(key, node)
+    return copy
+  }
+
   retire(ref: string) {
     const signed = this.byRef.get(ref)
     if (!signed) return

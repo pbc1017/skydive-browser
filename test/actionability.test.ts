@@ -7,8 +7,10 @@ import { parseLine } from '../src/engine/dsl-parser.ts'
 import { liveProvider, ScriptedLiveSession } from '../src/engine/providers.ts'
 import { StreamOperator } from '../src/engine/stream-operator.ts'
 import { observe, TabRouter } from '../src/engine/tab-router.ts'
+import { captureFrame } from '../src/engine/visual-peek.ts'
 import { EpochWatcher } from '../src/guard/epoch-watcher.ts'
 import { RefRegistry } from '../src/observation/ref-registry.ts'
+import { SnapshotCache } from '../src/observation/snapshot-cache.ts'
 import { defined } from './defined.ts'
 import { form, serve } from './frame-fixture.ts'
 import { responsesFixture } from './responses-fixture.ts'
@@ -49,6 +51,21 @@ async function fixture(t: TestContext, html: string, origin?: string, tabId = 't
   }
   return { page, run, ref, nodes, state }
 }
+
+test('initial canvas crop allows a delayed paint without claiming the source context', async t => {
+  const { page, state } = await fixture(t, '<canvas aria-label="Chart"></canvas>')
+  const snapshot = await observe(state)
+  const backendNodeId = defined(snapshot.canvasId)
+  await page.evaluate(() => {
+    setTimeout(() => {
+      document.querySelector('canvas')?.getContext('2d')?.fillRect(0, 0, 100, 100)
+    }, 80)
+  })
+  const options = { ref: { backendNodeId }, visibleOnly: true }
+  const initial = await captureFrame(state.tab, { ...options, waitForCanvas: true })
+  await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d')?.getImageData(0, 0, 1, 1).data[3])
+  assert.equal(initial.image, (await captureFrame(state.tab, options)).image)
+})
 
 test('goto observes post-DOMContentLoaded updates while an image still blocks load', async t => {
   const { page, run } = await fixture(t, '<main>Start</main>')
@@ -199,6 +216,21 @@ test('single-frame observations and effect verification each use just one AX req
     send.mock.calls.some(c => c.arguments[0] === 'Page.getFrameTree'),
     false,
   )
+})
+
+test('single-tab compact click executes once and the next generation observes its effect', async t => {
+  const { state, page, ref } = await fixture(t, `<button onclick="this.textContent='Accepted'">Accept</button>`)
+  const cache = new SnapshotCache(state.tab)
+  t.after(cache.dispose)
+  const live = new ScriptedLiveSession([[`c ${ref('Accept')}\n`], ['done verified']])
+  const run = await new StreamOperator(new Map([[state.tab.tabId, { ...state, cache }]]), live).run('accept', {
+    agentId: 'test',
+    assertOwner() {},
+  })
+  assert.equal(await page.locator('button').textContent(), 'Accepted')
+  assert.equal(run.metrics.commandsExecuted, 1)
+  assert.match(defined(live.observations[1]).text, /Accepted/)
+  assert.equal(run.results[0]?.effect, 'changed')
 })
 
 test('same-origin form actions, frame budget, masked values and closed-frame refs', async t => {
@@ -579,8 +611,7 @@ test('peek rulers align to viewport CSS pixels after scrolling and leave no DOM 
   t.mock.method(session, 'send', async (method: string) => {
     if (method !== 'Page.captureScreenshot') return send(method as 'Page.getLayoutMetrics')
     const overlay = page.locator('[id^=skydive-grid-]')
-    assert.equal(await overlay.count(), 1)
-    assert.equal(await overlay.evaluate(el => getComputedStyle(el).pointerEvents), 'none')
+    assert.equal(await overlay.count(), 0)
     throw new Error('capture failed')
   })
   await assert.rejects(run('peek'), /capture failed/)
@@ -872,6 +903,29 @@ test('DOM: a matching definition is available on demand without sending pixels o
   assert.ok(live.observations.every(o => !o.image))
   assert.doesNotMatch(defined(live.observations[0]).text, /Read this entry/)
   assert.match(defined(live.observations[1]).text, /Example: Read this entry\..*\n.*\(no change\)/s)
+})
+
+test('a named iframe button and its changed paragraph complete in two text observations', async t => {
+  // document.write inherits the writer's URL in Page.getFrameTree, while
+  // Playwright can still report about:blank alongside unrelated blank frames.
+  const { state, ref } = await fixture(
+    t,
+    `<iframe width=700 height=500></iframe><iframe hidden></iframe><iframe hidden></iframe>
+    <script>
+      const doc=document.querySelector('iframe').contentDocument
+      doc.open();doc.write('<p>Before</p><button onclick="document.querySelector(\\'p\\').textContent=\\'After\\'">Change</button>');doc.close()
+    </script>`,
+    await serve(t, ''),
+  )
+  const live = new ScriptedLiveSession([[`t1 click ${ref('Change')}`], ['done After']])
+  const result = await new StreamOperator(new Map([['test', state]]), live).run('Click Change', {
+    agentId: 'test',
+    assertOwner() {},
+  })
+  assert.equal(result.metrics.commandsExecuted, 1)
+  assert.equal(live.observations.length, 2)
+  assert.match(defined(live.observations[1]).text, /paragraph "After"/)
+  assert.ok(live.observations.every(o => !o.image))
 })
 
 test('Large cross-origin and SVG panels get a first frame beside named AX controls', async t => {

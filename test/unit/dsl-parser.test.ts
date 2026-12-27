@@ -1,7 +1,30 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LineParser, ModelLines, parseLine, StreamGuard, urlMatcher } from '../../src/engine/dsl-parser.ts'
+import {
+  finishReason,
+  LineParser,
+  ModelLines,
+  parseLine,
+  StreamGuard,
+  urlMatcher,
+} from '../../src/engine/dsl-parser.ts'
 import { defined } from '../defined.ts'
+
+test('Responses output truncation maps to length', () => {
+  assert.equal(finishReason('max_output_tokens'), 'length')
+})
+
+test('short commands bind to the observed alias and epoch, never the active tab', () => {
+  const parser = new ModelLines()
+  parser.binding = 't3@v7'
+  assert.equal(parser.push('c e1'), undefined)
+  assert.deepEqual(
+    [...defined(parser.push('2\nf e3 "hello"\ncxy 412 280\n'))],
+    ['click e12', 'type e3 "hello"', 'click_xy 412 280'].map(line => parseLine(`t3@v7 ${line}`)),
+  )
+  assert.throws(() => [...defined(parser.push('c e0\n'))], SyntaxError)
+  assert.throws(() => [...defined(new ModelLines().push('c e1\n'))], SyntaxError)
+})
 
 test('LineParser: incomplete fragments, escaped strings, CRLF, aliases, terminal done and real target IDs', () => {
   const parser = new LineParser()

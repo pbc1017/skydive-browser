@@ -255,6 +255,10 @@ With `url`, `stream_task` and `POST /stream` open one isolated background tab. O
 
 `tab_snapshot` and `POST /tabs/:tabId/snapshot` return `cacheHit`. A matching view can reuse the last AX read for up to 2,500 ms while CDP observation is active. Actions and document, frame or accessibility changes invalidate it. Set `forceRefresh: true` for a fresh read, including when a page may have changed without a CDP event. Set `SKYDIVE_BROWSER_SNAPSHOT_CACHE_TTL_MS` on the daemon to adjust the limit (`0` disables caching). Hits do not extend it.
 
+In `/stream`, a `SHORT` observation binds `c e12`, `f e3 "text"` and `cxy 412 280` to that generation's single tab and epoch. Explicit commands remain valid everywhere. Stream observations can reuse the post-action AX read until invalidated. With `provider: "openai-realtime"`, the operator can send a candidate before requesting the next response; it confirms the candidate only if it still matches the current observation.
+
+`metrics.timings` contains one entry per attempted round. Times are milliseconds; `null` means no text or executable line arrived. AX and screenshot work may overlap across tabs and with generation. `observeMs` includes foreground capture, `effectCheckMs` includes its AX read, and `drainWaitMs` measures the queue work still outstanding at stream end. Do not sum these as sequential latencies.
+
 `stream_task` captures a ruled image when a page has no interactive AX controls, once per document or URL. It crops to a canvas when present. Two missing, obstructed or unchanged `click`, `type`, `select` or `hover` attempts trigger a viewport image on the next turn. Identical images are suppressed per tab.
 
 Request `peek` for a viewport, ref or selector, or `peek_xy x y width height` for a closer crop. Both return JPEGs with viewport and clip geometry. Use the ruler labels directly as **viewport CSS pixels**, even on a scaled crop. Refresh after scrolling and peek again to verify visual changes.
@@ -283,7 +287,9 @@ Direct DSL runs require no provider. For streaming, set `SKYDIVE_BROWSER_PROVIDE
 
 With `SKYDIVE_TRANSPORT=auto` (default) or `ws`, the daemon preconnects one socket to the official OpenAI endpoint. Each task takes a fresh socket and starts its replacement. Unused sockets close after 50 seconds. By default the first request includes the DSL rules and initial AX together. Set `SKYDIVE_WS_WARMUP=1` to send the rules earlier in a separate `generate: false` request, which can increase input token usage.
 
-Official OpenAI Responses requests (WS and SSE) try `SKYDIVE_SERVICE_TIER=priority` by default. **Priority can cost more.** Use `none` or `default` to omit the field, `auto` for the project setting, or `flex` for flexible processing. Custom endpoints omit it unless explicitly configured. If a tiered request is rejected with a bad request or tier error before output, the process retries once and omits the field from subsequent requests.
+OpenAI Responses requests (WS and SSE) default to 1,024 output tokens per response. Set `SKYDIVE_MAX_OUTPUT_TOKENS` to a positive integer to change the limit. Zero or invalid values restore the default.
+
+Official OpenAI Responses requests (WS and SSE) try `SKYDIVE_SERVICE_TIER=priority` by default. **Priority can cost more.** Use `none` to omit the field, `default` for standard processing, `auto` for the project setting, or `flex` for flexible processing. Custom endpoints omit it unless explicitly configured. If a tiered request is rejected with a bad request or tier error before output, the process retries once and omits the field from subsequent requests.
 
 The socket chains `store: false` responses and sends AX changes and results. Sparse AX, canvases and large embedded or SVG panels get an initial ruled JPEG. Coordinate actions trigger visual verification after the batch; identical frames are suppressed. Interruptions drop queued commands and steer the current response; unavailable steering starts a fresh socket. Upgrade failure, expiry or lost context resumes over SSE with full AX and no socket ID. Custom base URLs and `sse` use SSE directly.
 

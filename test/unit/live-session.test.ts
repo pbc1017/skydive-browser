@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import sharp from 'sharp'
 import { mockLive } from '../../bench/mock-live.ts'
 import { ScriptedLiveSession, OpenCodeServeLiveSession as ServeSession } from '../../src/engine/live-session.ts'
 import { OpenCodeServer } from '../../src/engine/opencode-server.ts'
@@ -140,6 +141,11 @@ for (const kind of ['openai', 'gemini'] as const) {
     const mock = await mockLive(kind, [['t1 peek\n'], ['t1 check_layout\n'], ['done verified']])
     const tabs = engineTabs('A')
     const { tab } = defined(tabs.get('A'))
+    const data = (
+      await sharp({ create: { width: 960, height: 360, channels: 3, background: 'white' } })
+        .jpeg()
+        .toBuffer()
+    ).toString('base64')
     const original = tab.session.send.bind(tab.session)
     Object.assign(tab.page, { evaluate: async () => 2 })
     Object.assign(tab.session, {
@@ -150,7 +156,7 @@ for (const kind of ['openai', 'gemini'] as const) {
           assert.equal(params.clip.scale, 960 / 2048 / 2)
           assert.equal(params.format, 'jpeg')
           assert.equal(params.quality, 65)
-          return { data: '/9j/fixture' }
+          return { data }
         }
         return original(method as 'Page.enable')
       },
@@ -158,23 +164,24 @@ for (const kind of ['openai', 'gemini'] as const) {
     try {
       const result = await new StreamOperator(tabs, mock.session).run('inspect', options)
       assert.equal(result.summary, 'verified')
-      assert.doesNotMatch(JSON.stringify(result), /fixture/)
-      const payloads = mock.received.filter(m => JSON.stringify(m).includes('/9j/fixture'))
+      assert.doesNotMatch(JSON.stringify(result), /data:image|\/9j\//)
+      const payloads = mock.received.filter(m => JSON.stringify(m).includes('/9j/'))
       assert.equal(payloads.length, 1)
       assert.match(JSON.stringify(payloads), /clip=0,0,2048,768.*multiplying both axes by 2\.13333/)
       if (kind === 'openai') {
         assert.deepEqual(mock.received[0]?.session?.modalities, ['text'])
-        assert.deepEqual(payloads[0]?.item?.content[1], {
-          type: 'input_image',
-          image_url: 'data:image/jpeg;base64,/9j/fixture',
-        })
+        const part = payloads[0]?.item?.content[1] as { type: string; image_url: string }
+        assert.equal(part?.type, 'input_image')
+        assert.match(defined(part?.image_url), /^data:image\/jpeg;base64,\/9j\//)
       } else {
         const contents = mock.received.filter(m => m.clientContent)
         assert.equal(contents[1], payloads[0])
-        assert.deepEqual(contents[1]?.clientContent?.turns[0]?.parts.at(-1)?.inlineData, {
-          mimeType: 'image/jpeg',
-          data: '/9j/fixture',
-        })
+        const part = contents[1]?.clientContent?.turns[0]?.parts.at(-1)?.inlineData as {
+          mimeType: string
+          data: string
+        }
+        assert.equal(part?.mimeType, 'image/jpeg')
+        assert.match(defined(part?.data), /^\/9j\//)
       }
     } finally {
       await mock.close()

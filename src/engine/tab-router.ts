@@ -5,11 +5,12 @@ import { ensureCommittedNavigation, UncommittedNavigation } from '../broker/navi
 import { type EventReport, type TabEvents, trackEvents } from '../broker/tab-events.ts'
 import type { EpochWatcher } from '../guard/epoch-watcher.ts'
 import { diffSnapshots } from '../observation/ax-diff.ts'
-import { readAx, type SnapshotOptions, takeSnapshot } from '../observation/ax-snapshot.ts'
+import { readAx, type SnapshotOptions, snapshotFromAx, takeSnapshot } from '../observation/ax-snapshot.ts'
 import type { RefRegistry } from '../observation/ref-registry.ts'
 import type { SnapshotCache } from '../observation/snapshot-cache.ts'
 import type { ActionEffect, AxSnapshot, EpochEvent, SignedRef } from '../types.ts'
 import type { Command, TabCommand } from './dsl-parser.ts'
+import type { ObservationPipeline, RoundTiming } from './observation-pipeline.ts'
 import { center, pinLocator, runPageAction } from './page-actions.ts'
 import { captureFrame, InvalidPeekTarget, imageHash, type Point } from './visual-peek.ts'
 
@@ -33,14 +34,47 @@ export interface TabOperations {
   watch?(id: string, created: (targetId: string) => void): Promise<() => void>
 }
 
-export async function observe(state: Observation, options: SnapshotOptions = {}) {
+type PipelineOptions = { pipeline: ObservationPipeline; timing: RoundTiming }
+
+function checksAx(action: TabCommand['action']) {
+  return ['click', 'hover', 'goto', 'press', 'type', 'select'].includes(action)
+}
+
+// Any signal wakes the observer. It is not itself evidence of action success.
+async function nextPageChange({ page, session }: TabPage, signal?: AbortSignal) {
+  const wake = Promise.withResolvers<void>()
+  const changed = () => wake.resolve()
+  const timer = setTimeout(changed, 32)
+  const events = [
+    'Accessibility.nodesUpdated',
+    'DOM.childNodeInserted',
+    'DOM.attributeModified',
+    'DOM.characterDataModified',
+  ] as const
+  for (const event of events) session.on(event, changed)
+  page.on('requestfinished', changed)
+  signal?.addEventListener('abort', changed, { once: true })
+  try {
+    signal?.throwIfAborted()
+    await wake.promise
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', changed)
+    page.off('requestfinished', changed)
+    for (const event of events) session.off(event, changed)
+  }
+}
+
+export async function observe(state: Observation, options: SnapshotOptions = {}, fast?: PipelineOptions) {
   const { watcher, tab, registry } = state
-  state.cache?.resetDocuments()
+  if (!fast) state.cache?.resetDocuments()
   trackEvents(tab)
   for (let i = 0; i < 3; i++) {
     const epoch = watcher.epoch
     try {
-      const ax = await takeSnapshot(tab, registry, epoch, options)
+      const ax = fast
+        ? snapshotFromAx(await fast.pipeline.read(state, fast.timing), registry, epoch, options)
+        : await takeSnapshot(tab, registry, epoch, options)
       if (epoch === watcher.epoch) return ax
     } catch (error) {
       if (watcher.epoch === epoch) throw error
@@ -98,6 +132,9 @@ export function compactResults(results: Result[], ids: string[]) {
 }
 
 export interface RouterOptions extends Pick<SnapshotOptions, 'maxNodes' | 'maxLabelChars'> {
+  fast?: PipelineOptions
+  onPrepared?: (state: Observation) => void
+  validBinding?: (state: Observation, cmd: TabCommand) => boolean
   agentId: string
   assertOwner: (tabId: string) => void
   operations?: TabOperations
@@ -131,6 +168,7 @@ export class TabRouter {
   readonly metrics = { commandsExecuted: 0, staleDrops: 0 }
   private tails = new Map<string, Promise<void>>()
   private jobs: Promise<Result>[] = []
+  private latest = new Map<string, TabCommand>()
   readonly ids: string[]
   private stopped = new AbortController()
   private peekHashes: Map<string, string>
@@ -164,6 +202,7 @@ export class TabRouter {
     const id = alias ? (this.ids[Number(alias[1]) - 1] ?? command.tab) : command.tab
     const state = this.tabs.get(id)
     if (!state) throw new Error('Tab outside selected leases')
+    this.latest.set(id, command)
     const run = async (): Promise<Result> => {
       this.options.signal?.throwIfAborted()
       if (this.blocked.has(id)) {
@@ -185,7 +224,27 @@ export class TabRouter {
       // Invalidate before dispatch, including failures with uncertain effects.
       if (['goto', 'reload', 'back', 'forward', 'peek'].includes(command.action)) state.cache?.resetDocuments()
       else state.cache?.invalidate()
+      const documentRevision = state.cache?.documentRevision
       const result = await this.execute(state, command, events)
+      const fast = this.options.fast
+      if (
+        fast &&
+        this.options.onPrepared &&
+        this.latest.get(id) === command &&
+        state.cache?.active &&
+        !result.code &&
+        !['close', 'peek', 'peek_xy', 'snapshot', 'wait', 'dialog', 'wait_download', 'check_layout'].includes(
+          command.action,
+        )
+      ) {
+        this.options.assertOwner(id)
+        if (!checksAx(command.action) || documentRevision !== state.cache.documentRevision)
+          await fast.pipeline.read(state, fast.timing).catch(() => undefined)
+        if (['click_xy', 'hover_xy', 'drag_xy'].includes(command.action))
+          await fast.pipeline.preparePixels(state, fast.timing, this.options.delivered?.(id)).catch(() => {})
+        this.options.assertOwner(id)
+        if (this.latest.get(id) === command) this.options.onPrepared?.(state)
+      }
       events.report(result)
       return result
     }
@@ -249,11 +308,13 @@ export class TabRouter {
     } = state
     const { agentId, assertOwner, signal } = this.options
     const before = watcher.epoch
+    const started = performance.now()
+    let effectCheckMs = 0
     const action = cmd.action
     const fail = async (code: string): Promise<Result> => {
       this.drop(tabId)
       if (code === 'STALE_EPOCH') this.metrics.staleDrops++
-      const current = await observe(state, this.options)
+      const current = await observe(state, this.options, this.options.fast)
       assertOwner(tabId)
       const prev = this.options.delivered
         ? this.options.delivered(tabId)
@@ -283,18 +344,12 @@ export class TabRouter {
     const irreversible = action === 'eval' || action === 'upload' || (cmd.action === 'press' && /Enter$/i.test(cmd.key))
     let effect: ActionEffect = 'unknown'
     // Canvas gestures can change pixels without changing AX.
-    const verify =
-      action === 'click' ||
-      action === 'hover' ||
-      action === 'goto' ||
-      action === 'press' ||
-      action === 'type' ||
-      action === 'select'
+    const verify = checksAx(action)
     const initialUrl = page.url()
     const valid = () => {
       signal?.throwIfAborted()
       assertOwner(tabId)
-      return before === watcher.epoch && !this.blocked.has(tabId)
+      return before === watcher.epoch && !this.blocked.has(tabId) && this.options.validBinding?.(state, cmd) !== false
     }
     let value: unknown
     const extra: Partial<Result> = {}
@@ -390,20 +445,19 @@ export class TabRouter {
             () => this.options.operations?.failures?.(tabId) ?? '',
             navigation,
           )
-          // Allow a short burst of post-DOMContentLoaded rendering, bounded on busy pages.
+          if (this.options.fast && state.cache?.active) {
+            await nextPageChange(state.tab, signal)
+            break
+          }
+          // Wake on the first post-commit mutation; retain a bounded quiet-page fallback.
           await page.evaluate(
             () =>
               new Promise<void>(resolve => {
-                const observer = new MutationObserver(() => {
-                  clearTimeout(quiet)
-                  quiet = setTimeout(finish, 32)
-                })
-                let quiet = setTimeout(finish, 32)
-                const limit = setTimeout(finish, 120)
+                const observer = new MutationObserver(finish)
+                const quiet = setTimeout(finish, 32)
                 function finish() {
                   observer.disconnect()
                   clearTimeout(quiet)
-                  clearTimeout(limit)
                   resolve()
                 }
                 observer.observe(document, { childList: true, subtree: true, characterData: true })
@@ -422,10 +476,12 @@ export class TabRouter {
           break
         case 'peek':
         case 'peek_xy': {
+          const captureStart = performance.now()
           const frame = await captureFrame(
             state.tab,
             cmd.action === 'peek_xy' ? { rect: cmd } : { selector: cmd.selector, ref, target },
           )
+          if (this.options.fast) this.options.fast.timing.captureMs += performance.now() - captureStart
           extra.imageCrop = frame.image
           value = frame.geometry
           if (!valid()) return await fail('STALE_EPOCH')
@@ -437,7 +493,7 @@ export class TabRouter {
           break
         }
         case 'snapshot': {
-          const snapshot = await observe(state, { ...this.options, query: cmd.query })
+          const snapshot = await observe(state, { ...this.options, query: cmd.query }, this.options.fast)
           events.observed()
           if (!this.options.delivered) state.previous = { agentId, snapshot }
           value = snapshot.text
@@ -472,8 +528,13 @@ export class TabRouter {
         }
       }
       if (verify && before === watcher.epoch && page.url() === initialUrl) {
-        const ax = await readAx(state.tab).catch(() => undefined)
+        await Promise.allSettled(cleanups.splice(0).map(cleanup => cleanup()))
+        const fast = this.options.fast
+        const started = performance.now()
+        const ax = await (fast ? fast.pipeline.read(state, fast.timing) : readAx(state.tab)).catch(() => undefined)
         if (ax) effect = registry.recordEffect(ax.summaries)
+        effectCheckMs = performance.now() - started
+        if (fast) fast.timing.effectCheckMs += effectCheckMs
       }
       // AX can stay identical after accepting a confirmation or saving a file.
       if (page.url() !== initialUrl || (effect === 'unchanged' && events.hasEffect)) effect = 'changed'
@@ -509,6 +570,7 @@ export class TabRouter {
       throw error
     } finally {
       await Promise.allSettled(cleanups.map(cleanup => cleanup()))
+      if (this.options.fast) this.options.fast.timing.actionExecMs += performance.now() - started - effectCheckMs
       this.navigating.delete(tabId)
       if (before !== watcher.epoch) this.drop(tabId)
     }

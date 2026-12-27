@@ -172,7 +172,7 @@ function stamp(this: HTMLElement, nonce: string, action: string) {
     value: () => target === this || (target as HTMLLabelElement).control === this,
   })
   target.setAttribute('data-skydive-pin', nonce)
-  return target
+  return target === this ? true : target
 }
 
 export async function pinLocator(
@@ -188,16 +188,20 @@ export async function pinLocator(
   const { object } = await session.send('DOM.resolveNode', { backendNodeId })
   const objectId = object.objectId
   if (!objectId) return
-  cleanups.push(async () => {
+  const release = async () => {
     await session.send('Runtime.releaseObject', { objectId })
-  })
+  }
+  cleanups.push(release)
   const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
     objectId,
     functionDeclaration: String(stamp),
     arguments: [{ value: nonce }, { value: action }],
   })
-  const pinned = result.objectId
+  // Ordinary refs already have the exact CDP object. Only label retargeting
+  // needs another remote handle; both still use native locator actionability.
+  const pinned = result.value === true ? objectId : result.objectId
   if (exceptionDetails || !pinned) return
+  if (pinned === objectId) cleanups.pop()
   cleanups.push(async () => {
     try {
       await session.send('Runtime.callFunctionOn', {
@@ -399,10 +403,12 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
       // Background tabs can suspend animation frames and page timers.
       const deadline = performance.now() + 350
       for (;;) {
-        await delay(25)
         if (!valid()) return { failure: 'STALE_EPOCH' }
         const result = await wheel.evaluate((handle, expired) => handle.finish(expired), performance.now() >= deadline)
-        if (!result) continue
+        if (!result) {
+          await delay(25)
+          continue
+        }
         effect = result.moved ? 'changed' : 'unchanged'
         if (report) value = { scrolled: result.scrolled, visibleHeadings: result.visibleHeadings.map(safeText) }
         break
