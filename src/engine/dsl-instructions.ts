@@ -11,7 +11,7 @@ dialog accept ["text"]|dismiss arms the next native dialog on this tab; put it b
 After a download trigger, use wait_download [ms] (500–30000, default 10000) in the same batch.
 For redirects, use wait_url PATTERN [ms] (50–30000, default 10000): substring, full URL glob containing * (? matches one character only in globs), or /regex/flags with escaped slashes. JSON-quote patterns with spaces. Check the new page after a match; URL_TIMEOUT stops that tab's batch.
 open [profile] URL opens the next alias. t1 close closes only a tab you opened.
-Each turn already supplies updated AX (full snapshot or diff: + added, ~ changed, - removed).
+Each turn already supplies updated AX (full snapshot or diff: + added, ~ changed, - removed). Read new popup text there. When a later click could dismiss it, read the text with eval immediately after its trigger in the same batch, then continue known steps.
 Never emit bare snapshot. If a requested link ref is listed, batch the requested scroll then click that ref. The locator scrolls it into view. Otherwise filter "... +N hidden" with snapshot query <target name>.
 AX can be truncated or offscreen. For visible text, headings, panel titles or bounds, use t1 eval with rect=el.getBoundingClientRect(); check el.checkVisibility() && rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth.
 If requested text, headings or controls aren't visible (e.g. eval -> []), t1 scroll down and re-check. Scroll reports position, maxScroll and visibleHeadings; if the pane doesn't move, use scroll_xy over it.

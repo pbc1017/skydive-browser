@@ -223,12 +223,14 @@ export async function readAx(
   tree: AxNode[]
   root: AxNode | undefined
   summaries: AxNodeSummary[]
+  canvas?: AxNode
 }> {
   const session = 'session' in source ? source.session : source
   const { nodes: tree } = await session.send('Accessibility.getFullAXTree')
   const root = tree.find(n => n.role?.value === 'RootWebArea')
   const summaries = summarizeTree(tree, root?.frameId ?? '')
-  const result = { tree, root, summaries }
+  const isCanvas = (n: AxNode) => !n.ignored && n.role?.value === 'Canvas'
+  const result = { tree, root, summaries, canvas: tree.find(isCanvas) }
   if (!('session' in source) || !root?.frameId) return result
   const frames = source.page.frames?.()
   if (!frames || frames.length <= 1) return result
@@ -245,14 +247,22 @@ export async function readAx(
       const ax = await session.send('Accessibility.getFullAXTree', { frameId: id }).catch(() => undefined)
       if (!ax || !cache.get(key)) {
         observer?.invalidate()
-        return []
+        return
       }
       const url = URL.parse(frame.url())
       const frameHint = url && /^https?:$/.test(url.protocol) ? url.hostname : 'embedded'
-      return summarizeTree(ax.nodes, key, frameHint)
+      return {
+        summaries: summarizeTree(ax.nodes, key, frameHint),
+        // Only local frames share the main session's backend IDs and viewport.
+        canvas: session === source.session ? ax.nodes.find(isCanvas) : undefined,
+      }
     }),
   )
-  for (const group of groups) for (const node of group) summaries.push(node)
+  for (const group of groups) {
+    if (!group) continue
+    result.canvas ??= group.canvas
+    for (const node of group.summaries) summaries.push(node)
+  }
   return result
 }
 
@@ -289,7 +299,7 @@ export async function takeSnapshot(
 }
 
 export function snapshotFromAx(
-  { tree, root, summaries }: Awaited<ReturnType<typeof readAx>>,
+  { tree, root, summaries, canvas }: Awaited<ReturnType<typeof readAx>>,
   registry: RefRegistry,
   epoch: number,
   options: SnapshotOptions,
@@ -306,7 +316,6 @@ export function snapshotFromAx(
   const nodes = budget(matched, options)
   const hidden = matched.length - nodes.length
   const meta = { tabId: registry.tabId, epoch, url: safeUrl(String(url ?? '')) }
-  const canvas = tree.find(n => !n.ignored && String(n.role?.value).toLowerCase() === 'canvas')
   const controls = all.filter(n => interactive.has(n.role))
   // Unlabelled decorative links alone don't make a rich DOM page visual-only.
   const hasCanvasOrEmptyInteractive =

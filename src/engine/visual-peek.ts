@@ -8,8 +8,8 @@ export class InvalidPeekTarget extends Error {}
 
 // A large embedded editor or SVG map can expose only its toolbar to AX.
 export async function hasVisualPanel(tab: TabPage) {
-  return tab.page.locator('iframe, svg:has(path)').evaluateAll(elements =>
-    elements.some(el => {
+  const panel = await tab.page.evaluateHandle(() =>
+    Array.from(document.querySelectorAll('iframe, canvas, svg:has(path)')).find(el => {
       const box = el.getBoundingClientRect()
       const width = Math.min(box.right, innerWidth) - Math.max(box.left, 0)
       const height = Math.min(box.bottom, innerHeight) - Math.max(box.top, 0)
@@ -21,17 +21,64 @@ export async function hasVisualPanel(tab: TabPage) {
       )
     }),
   )
+  try {
+    if (!panel.asElement()) return false
+    await panel.evaluate(waitForCanvasPaint)
+    return true
+  } finally {
+    await panel.dispose()
+  }
 }
 
 export type Point = { x: number; y: number }
 export type Rect = Point & { width: number; height: number }
 interface PeekTarget {
+  waitForCanvas?: boolean
   padding?: number
   visibleOnly?: boolean
   selector?: string
   ref?: Pick<SignedRef, 'backendNodeId'>
   target?: Locator
   rect?: Rect
+}
+
+// Sample a separate surface: requesting a context on an uninitialized source
+// canvas could prevent the page from subsequently choosing WebGL.
+async function waitForCanvasPaint(this: Element, panel: Element | undefined = this) {
+  if (!panel || !['canvas', 'iframe'].includes(panel.localName)) return
+  const child = panel.localName === 'iframe' ? (panel as HTMLIFrameElement).contentDocument : null
+  if (panel.localName === 'iframe' && !child) return
+  const sample = new OffscreenCanvas(32, 32).getContext('2d', { willReadFrequently: true })
+  if (!sample) return
+  await new Promise<void>(resolve => {
+    let frame = 0
+    const timeout = setTimeout(finish, 350)
+    function finish() {
+      cancelAnimationFrame(frame)
+      clearTimeout(timeout)
+      resolve()
+    }
+    const check = () => {
+      try {
+        if (!panel.isConnected) return finish()
+        const canvas = child ? child.querySelector('canvas') : (panel as HTMLCanvasElement)
+        // Script text in a loading frame is not visible content.
+        // biome-ignore lint/performance/useDomNodeTextContent: only wait on a visually empty panel
+        if (!canvas && (child?.readyState === 'complete' || child?.body?.innerText.trim())) return finish()
+        if (canvas?.width && canvas.height) {
+          sample.clearRect(0, 0, 32, 32)
+          sample.drawImage(canvas, 0, 0, 32, 32)
+          const pixels = new Uint32Array(sample.getImageData(0, 0, 32, 32).data.buffer)
+          if (pixels.some(pixel => pixel !== pixels[0])) return finish()
+        }
+        frame = requestAnimationFrame(check)
+      } catch {
+        // Cross-origin pixels cannot be inspected. Capture normally.
+        finish()
+      }
+    }
+    check()
+  })
 }
 
 export async function capture(tab: TabPage, selector?: string, ref?: Pick<SignedRef, 'backendNodeId'>) {
@@ -106,7 +153,7 @@ async function ruledImage(
 
 export async function captureFrame(
   tab: TabPage,
-  { selector, ref, target, rect, visibleOnly, padding = 0 }: PeekTarget,
+  { selector, ref, target, rect, visibleOnly, waitForCanvas, padding = 0 }: PeekTarget,
 ) {
   const { session } = tab
   if (target) await target.scrollIntoViewIfNeeded({ timeout: 3000 })
@@ -138,6 +185,20 @@ export async function captureFrame(
       })
       if (nodeIds.length !== 1) throw new InvalidPeekTarget()
       backendNodeId = (await session.send('DOM.describeNode', { nodeId: nodeIds[0] })).node.backendNodeId
+    }
+    if (waitForCanvas) {
+      const { object } = await session.send('DOM.resolveNode', { backendNodeId })
+      if (object.objectId) {
+        try {
+          await session.send('Runtime.callFunctionOn', {
+            objectId: object.objectId,
+            functionDeclaration: waitForCanvasPaint.toString(),
+            awaitPromise: true,
+          })
+        } finally {
+          await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {})
+        }
+      }
     }
     const { model } = await session.send('DOM.getBoxModel', { backendNodeId })
     const xs = model.border.filter((_, i) => i % 2 === 0)

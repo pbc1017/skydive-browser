@@ -86,7 +86,7 @@ export class ObservationPipeline {
     if (revision === undefined || this.current(state) !== entry) return
     const start = performance.now()
     try {
-      const canvas = entry.ax.tree.find(n => !n.ignored && n.role?.value === 'Canvas')
+      const canvas = entry.ax.canvas
       let target: Parameters<typeof captureFrame>[1] = {}
       if (canvas?.backendDOMNodeId) target = { ref: { backendNodeId: canvas.backendDOMNodeId } }
       else if (previous?.epoch === entry.epoch) {

@@ -7,6 +7,7 @@ import { parseLine } from '../src/engine/dsl-parser.ts'
 import { liveProvider, ScriptedLiveSession } from '../src/engine/providers.ts'
 import { StreamOperator } from '../src/engine/stream-operator.ts'
 import { observe, TabRouter } from '../src/engine/tab-router.ts'
+import { captureFrame } from '../src/engine/visual-peek.ts'
 import { EpochWatcher } from '../src/guard/epoch-watcher.ts'
 import { RefRegistry } from '../src/observation/ref-registry.ts'
 import { SnapshotCache } from '../src/observation/snapshot-cache.ts'
@@ -50,6 +51,21 @@ async function fixture(t: TestContext, html: string, origin?: string, tabId = 't
   }
   return { page, run, ref, nodes, state }
 }
+
+test('initial canvas crop allows a delayed paint without claiming the source context', async t => {
+  const { page, state } = await fixture(t, '<canvas aria-label="Chart"></canvas>')
+  const snapshot = await observe(state)
+  const backendNodeId = defined(snapshot.canvasId)
+  await page.evaluate(() => {
+    setTimeout(() => {
+      document.querySelector('canvas')?.getContext('2d')?.fillRect(0, 0, 100, 100)
+    }, 80)
+  })
+  const options = { ref: { backendNodeId }, visibleOnly: true }
+  const initial = await captureFrame(state.tab, { ...options, waitForCanvas: true })
+  await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d')?.getImageData(0, 0, 1, 1).data[3])
+  assert.equal(initial.image, (await captureFrame(state.tab, options)).image)
+})
 
 test('goto observes post-DOMContentLoaded updates while an image still blocks load', async t => {
   const { page, run } = await fixture(t, '<main>Start</main>')

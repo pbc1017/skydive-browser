@@ -470,7 +470,9 @@ export class StreamOperator {
                 live &&
                 visualPages.get(id) !== page &&
                 (!namedFrameTarget || current.hasCanvas) &&
-                (current.hasCanvasOrEmptyInteractive || (first && (await hasVisualPanel(state.tab).catch(() => false))))
+                (current.hasCanvas ||
+                  (first && (await hasVisualPanel(state.tab).catch(() => false))) ||
+                  current.hasCanvasOrEmptyInteractive)
               const hasPeek = crop?.tabId === id && crop.epoch === current.epoch
               if (live && (visual || stalled || verifyPixels.has(id)) && !hasPeek) {
                 const target =
@@ -482,7 +484,12 @@ export class StreamOperator {
                 const cached = stalled ? undefined : pipeline.pixels(state)
                 const captureStart = performance.now()
                 const frame =
-                  cached ?? (await captureFrame(state.tab, { ...target, visibleOnly: true }).catch(() => undefined))
+                  cached ??
+                  (await captureFrame(state.tab, {
+                    ...target,
+                    visibleOnly: true,
+                    waitForCanvas: visual && current.hasCanvas && !stalled,
+                  }).catch(() => undefined))
                 if (!cached) timing.captureMs += performance.now() - captureStart
                 opts.assertOwner(id)
                 if (frame) {
