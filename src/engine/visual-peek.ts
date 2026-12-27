@@ -42,6 +42,19 @@ export async function capture(tab: TabPage, selector?: string, ref?: Pick<Signed
 // have identical geometry across turns, even when the page changes entirely.
 let lastRuler: { svg: string; pixels: Promise<Buffer> } | undefined
 
+// Numeric rulers need no font discovery or text shaping. Draw seven-segment
+// digits in CSS coordinates so the first capture costs the same as later ones.
+const segments = ['M1 0h4', 'M5 0v4', 'M5 4v4', 'M1 8h4', 'M1 4v4', 'M1 0v4', 'M1 4h4']
+const digits = ['012345', '12', '01643', '01623', '5612', '05623', '056423', '012', '0123456', '501623']
+
+function rulerLabel(value: number, x: number, baseline: number, font: number) {
+  const strokes = Array.from(String(value), (digit, i) => {
+    const path = Array.from(digits[Number(digit)] ?? '', s => segments[Number(s)]).join('')
+    return `<path transform="translate(${7 * i} 0)" d="${path}"/>`
+  }).join('')
+  return `<g transform="translate(${x} ${baseline - font * 0.8}) scale(${font / 10})">${strokes}</g>`
+}
+
 // Rasterize the ruler in screenshot space, preserving viewport CSS labels.
 async function ruledImage(
   data: string,
@@ -65,15 +78,16 @@ async function ruledImage(
   for (let x = Math.ceil(left / step) * step; x < right; x += step) {
     grid += `M${x + 0.5} ${top}v${bottom - top}`
     const space = String(x).length * font * 0.62 + 4
-    labels.push(`<text x="${x + space > right ? x - space : x + 3}" y="${top + font + 1}">${x}</text>`)
+    labels.push(rulerLabel(x, x + space > right ? x - space : x + 3, top + font + 1, font))
   }
   for (let y = Math.ceil(top / step) * step; y < bottom; y += step) {
     grid += `M${left} ${y + 0.5}h${right - left}`
-    if (y - top >= font * 2) labels.push(`<text x="${left + 3}" y="${y - 3}">${y}</text>`)
+    if (y - top >= font * 2) labels.push(rulerLabel(y, left + 3, y - 3, font))
   }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${clip.x} ${clip.y} ${clip.width} ${clip.height}" preserveAspectRatio="none">
     <path d="${grid}" stroke="white" stroke-width="3" opacity=".32"/><path d="${grid}" stroke="#102030" opacity=".65"/>
-    <g font-family="monospace" font-size="${font}" font-weight="bold" fill="#102030" stroke="white" stroke-width=".5">${labels.join('')}</g></svg>`
+    <defs><g id="labels" fill="none" stroke-linecap="round">${labels.join('')}</g></defs>
+    <use href="#labels" stroke="white" stroke-width="2.5"/><use href="#labels" stroke="#102030" stroke-width="1.4"/></svg>`
   if (lastRuler?.svg !== svg) lastRuler = { svg, pixels: sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer() }
   const [rgb, rgba] = await Promise.all([input.removeAlpha().toColourspace('srgb').raw().toBuffer(), lastRuler.pixels])
   // Most of the ruler is transparent. Blend only its ink, avoiding a

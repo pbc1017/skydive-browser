@@ -890,9 +890,16 @@ test('DOM: a matching definition is available on demand without sending pixels o
 })
 
 test('a named iframe button and its changed paragraph complete in two text observations', async t => {
+  // document.write inherits the writer's URL in Page.getFrameTree, while
+  // Playwright can still report about:blank alongside unrelated blank frames.
   const { state, ref } = await fixture(
     t,
-    `<iframe width=700 height=500 srcdoc="<p>Before</p><button onclick=&quot;document.querySelector('p').textContent='After'&quot;>Change</button>"></iframe>`,
+    `<iframe width=700 height=500></iframe><iframe hidden></iframe><iframe hidden></iframe>
+    <script>
+      const doc=document.querySelector('iframe').contentDocument
+      doc.open();doc.write('<p>Before</p><button onclick="document.querySelector(\\'p\\').textContent=\\'After\\'">Change</button>');doc.close()
+    </script>`,
+    await serve(t, ''),
   )
   const live = new ScriptedLiveSession([[`t1 click ${ref('Change')}`], ['done After']])
   const result = await new StreamOperator(new Map([['test', state]]), live).run('Click Change', {
