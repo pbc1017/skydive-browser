@@ -60,6 +60,7 @@ test('Responses: fragmented UTF-8 SSE, inline vision, completed turn IDs, usage 
   assert.equal((await collect(session)).at(-1)?.finishReason, 'completed')
   assert.deepEqual(requests[0], {
     model: 'gpt-6.1-terra',
+    max_output_tokens: 1024,
     reasoning: { effort: 'none' },
     stream: true,
     prompt_cache_key: 'skydive-browser-dsl-v1',
@@ -88,6 +89,35 @@ test('Responses: fragmented UTF-8 SSE, inline vision, completed turn IDs, usage 
     await live.pushObservation('test')
     await collect(live)
     assert.equal(requests.at(-1)?.model, override ?? 'custom')
+    await live.close()
+  }
+})
+
+test('Responses SSE: cap output and exclude truncated IDs from subsequent turns', async t => {
+  const requests: { max_output_tokens: number; previous_response_id?: string }[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)))
+    return new Response(
+      delta('done partial') +
+        sse({
+          type: 'response.incomplete',
+          response: { id: 'cut', usage, incomplete_details: { reason: 'max_output_tokens' } },
+        }),
+    )
+  })
+  for (const value of ['0', '512', '-1', 'abc', '1.5']) {
+    const live = liveProvider('openai', undefined, undefined, {
+      OPENAI_API_KEY: 'fixture',
+      SKYDIVE_TRANSPORT: 'sse',
+      SKYDIVE_MAX_OUTPUT_TOKENS: value,
+    })
+    for (let i = 0; i < 2; i++) {
+      await live.pushObservation('inspect')
+      assert.equal((await collect(live)).at(-1)?.finishReason, 'length')
+      assert.equal(requests.at(-1)?.max_output_tokens, value === '512' ? 512 : 1024)
+      assert.equal(requests.at(-1)?.previous_response_id, undefined)
+    }
+    assert.deepEqual(live.stats?.tokens, [usage, usage])
     await live.close()
   }
 })

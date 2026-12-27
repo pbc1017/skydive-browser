@@ -6,6 +6,7 @@ import { ResponsesWsSession } from '../src/engine/responses-ws-session.ts'
 interface Request {
   type: string
   service_tier?: string
+  max_output_tokens?: number
   generate?: boolean
   store?: boolean
   previous_response_id?: string
@@ -15,7 +16,7 @@ interface Request {
 export async function responsesFixture(
   t: TestContext,
   respond: (request: Request, send: (event: object) => void, id: string) => string | undefined,
-  options: { warmup?: boolean; serviceTier?: string } = {},
+  options: { warmup?: boolean; serviceTier?: string; maxOutputTokens?: string } = {},
 ) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   t.after(async () => {

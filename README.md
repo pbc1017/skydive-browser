@@ -287,6 +287,8 @@ Direct DSL runs require no provider. For streaming, set `SKYDIVE_BROWSER_PROVIDE
 
 With `SKYDIVE_TRANSPORT=auto` (default) or `ws`, the daemon preconnects one socket to the official OpenAI endpoint. Each task takes a fresh socket and starts its replacement. Unused sockets close after 50 seconds. By default the first request includes the DSL rules and initial AX together. Set `SKYDIVE_WS_WARMUP=1` to send the rules earlier in a separate `generate: false` request, which can increase input token usage.
 
+OpenAI Responses requests (WS and SSE) default to 1,024 output tokens per response. Set `SKYDIVE_MAX_OUTPUT_TOKENS` to a positive integer to change the limit. Zero or invalid values restore the default.
+
 Official OpenAI Responses requests (WS and SSE) try `SKYDIVE_SERVICE_TIER=priority` by default. **Priority can cost more.** Use `none` to omit the field, `default` for standard processing, `auto` for the project setting, or `flex` for flexible processing. Custom endpoints omit it unless explicitly configured. If a tiered request is rejected with a bad request or tier error before output, the process retries once and omits the field from subsequent requests.
 
 The socket chains `store: false` responses and sends AX changes and results. Sparse AX, canvases and large embedded or SVG panels get an initial ruled JPEG. Coordinate actions trigger visual verification after the batch; identical frames are suppressed. Interruptions drop queued commands and steer the current response; unavailable steering starts a fresh socket. Upgrade failure, expiry or lost context resumes over SSE with full AX and no socket ID. Custom base URLs and `sse` use SSE directly.

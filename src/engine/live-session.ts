@@ -572,7 +572,13 @@ export function rejectTier(status: unknown, error: unknown) {
   return true
 }
 
+export function responsesTokenLimit(value = process.env.SKYDIVE_MAX_OUTPUT_TOKENS) {
+  const limit = Number(value)
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : 1024
+}
+
 interface ResponsesOptions {
+  maxOutputTokens?: string
   apiKey?: string
   model?: string
   baseUrl?: string
@@ -627,6 +633,7 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
         body: JSON.stringify({
           model: this.options.model ?? process.env.OPENAI_RESPONSES_MODEL ?? DEFAULT_RESPONSES_MODEL,
           service_tier: tier,
+          max_output_tokens: responsesTokenLimit(this.options.maxOutputTokens),
           input,
           stream: true,
           previous_response_id: this.previous,

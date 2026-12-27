@@ -4,6 +4,7 @@ import {
   LiveError,
   rejectTier,
   responsesInput,
+  responsesTokenLimit,
   SocketSession,
   serviceTier,
 } from './live-session.ts'
@@ -14,7 +15,13 @@ interface Event {
   type: string
   status?: number
   error?: { status?: number; code?: string }
-  response?: { id?: string; status?: string; usage?: unknown; error?: Event['error'] }
+  response?: {
+    id?: string
+    status?: string
+    usage?: unknown
+    error?: Event['error']
+    incomplete_details?: { reason?: string }
+  }
   response_id?: string
   sequence_number?: number
   delta?: string
@@ -23,6 +30,7 @@ interface Event {
 export class SteerUnavailable extends Error {}
 
 export interface WsOptions {
+  maxOutputTokens?: string
   model?: string
   apiKey?: string
   url?: string
@@ -42,12 +50,14 @@ export class ResponsesWsSession extends SocketSession<Event> {
   private restart = false
   private readonly warm: boolean
   private readonly tier?: string
+  private readonly maxOutputTokens: number
   private retryInput?: object[]
   onIdleError?: () => void
 
   constructor(options: WsOptions = {}) {
     super(options)
     this.warm = options.warmup ?? false
+    this.maxOutputTokens = responsesTokenLimit(options.maxOutputTokens)
     this.tier = options.serviceTier ?? process.env.SKYDIVE_SERVICE_TIER
   }
 
@@ -82,6 +92,7 @@ export class ResponsesWsSession extends SocketSession<Event> {
       service_tier: tier,
       model: this.options.model ?? process.env.OPENAI_RESPONSES_MODEL ?? DEFAULT_RESPONSES_MODEL,
       store: false,
+      max_output_tokens: this.maxOutputTokens,
       generate: warmup ? false : undefined,
       previous_response_id: this.previous,
       reasoning: { effort: 'none' },
@@ -156,6 +167,17 @@ export class ResponsesWsSession extends SocketSession<Event> {
     // Text events need not carry a response ID. Ignore even untagged output
     // between cancellation and the successor's response.created.
     if (this.current && id && id !== this.current) return
+    if (
+      type === 'response.incomplete' &&
+      this.current &&
+      !this.warming &&
+      response?.incomplete_details?.reason === 'max_output_tokens'
+    ) {
+      if (response.usage) this.stats.tokens.push(response.usage)
+      this.retryInput = undefined
+      this.current = this.steerFrom = undefined
+      return this.finish('length')
+    }
     if (type === 'response.failed' || type === 'response.incomplete') throw new LiveError('response_failed')
     if (!this.current) return
     if (type === 'response.output_text.delta' && !this.warming && typeof delta === 'string' && delta) {
