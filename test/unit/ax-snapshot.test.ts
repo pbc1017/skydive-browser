@@ -113,6 +113,8 @@ test('AX budget: layer, focus and changed controls win; hidden refs stay valid u
     },
   })
   const state = new ObservationState()
+  const targeted = await takeSnapshot(session, refs, 1, { maxNodes: 1, goal: `Find Field 197 ${'가'.repeat(100)}` })
+  assert.equal(targeted.nodes[0]?.backendNodeId, 198)
   const first = await takeSnapshot(session, refs, 1)
   state.stage(first)
   assert.equal(state.delivered, undefined)

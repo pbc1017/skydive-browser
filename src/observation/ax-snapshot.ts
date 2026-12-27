@@ -7,6 +7,7 @@ import type { RefRegistry } from './ref-registry.ts'
 import type { SnapshotCache } from './snapshot-cache.ts'
 
 export interface SnapshotOptions {
+  goal?: string
   scope?: ReadonlySet<number>
   query?: string
   maxNodes?: number
@@ -75,13 +76,22 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
     const name =
       node.name?.value ||
       (child && !child.ignored && !password(child) && child.role?.value === 'StaticText' && child.name?.value)
-    if (!interactive.has(role) && !(display.has(role) && name) && !(focused && role !== 'RootWebArea')) continue
+    // Small graphical panels often expose popups only as StaticText in a
+    // named region. Deliver that text with the controls and their AX diff.
+    const panelText = nodes.length <= 512 && role === 'StaticText' && !!name
+    if (!panelText && !interactive.has(role) && !(display.has(role) && name) && !(focused && role !== 'RootWebArea'))
+      continue
     let inLayer = layers.has(role)
     let frameId = frameHint ? defaultFrameId : node.frameId
     let landmark = ''
     let parent = node.parentId && byId.get(node.parentId)
     while (parent) {
       if (password(parent)) continue next
+      if (
+        panelText &&
+        (interactive.has(String(parent.role?.value)) || parent.properties?.some(p => p.name === 'editable'))
+      )
+        continue next
       frameId ??= parent.frameId
       const kind = String(parent.role?.value ?? '')
       if (!parent.ignored && layers.has(kind)) inLayer = true
@@ -91,6 +101,7 @@ export function summarizeTree(nodes: AxNode[], defaultFrameId: string, frameHint
       }
       parent = parent.parentId && byId.get(parent.parentId)
     }
+    if (panelText && !landmark.startsWith('region:')) continue
     const summary: AxNodeSummary = {
       role,
       name: safeText(String(name || '')),
@@ -139,11 +150,14 @@ export function hiddenLine(count: number) {
 
 function budget(nodes: SignedRef[], options: SnapshotOptions) {
   const prior = options.previous?.full
+  const limitNodes = options.maxNodes ?? 150
+  const goal = nodes.length > limitNodes ? options.goal?.toLowerCase() : undefined
   function priority(node: SignedRef) {
     const control = interactive.has(node.role)
     // An outer popover can mark the entire dashboard inLayer. Prefer the
     // explicit foreground landmark even when region controls also have that flag.
     if (control && layers.has(node.landmark.split(':', 1)[0] ?? '')) return -1
+    if (control && node.name.length >= 3 && goal?.includes(node.name.toLowerCase())) return 0
     if (control && node.inLayer) return 0
     if (node.focused) return 1
     const old = prior?.get(node.ref)
@@ -152,7 +166,6 @@ function budget(nodes: SignedRef[], options: SnapshotOptions) {
   }
   const limit = options.maxLabelChars ?? 80
   const clip = (s: string) => (s.length <= limit ? s : Array.from(s).slice(0, limit).join(''))
-  const limitNodes = options.maxNodes ?? 150
   const counts = nodes.length > limitNodes && nodes.some(n => n.frameHint) ? new Map<string, number>() : undefined
   return nodes
     .map(node => {

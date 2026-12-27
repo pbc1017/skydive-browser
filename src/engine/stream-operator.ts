@@ -356,7 +356,7 @@ export class StreamOperator {
               if (!entry) return
               discardPush()
               const id = randomUUID().replaceAll('-', '')
-              const snapshot = snapshotFromAx(entry.ax, state.registry.preview(), entry.epoch, opts)
+              const snapshot = snapshotFromAx(entry.ax, state.registry.preview(), entry.epoch, { ...opts, goal })
               const text = snapshot.text.replaceAll(`TAB ${state.tab.tabId} `, `TAB ${alias(state.tab.tabId)} `)
               const frame = pipeline.pixels(state)
               const header = frame ? `\n${cropHeader(alias(state.tab.tabId), frame.geometry)}` : ''
@@ -449,6 +449,7 @@ export class StreamOperator {
               const current = await observe(
                 state,
                 {
+                  goal,
                   maxNodes: opts.maxNodes,
                   maxLabelChars: opts.maxLabelChars,
                   previous: before,
