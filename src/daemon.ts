@@ -5,6 +5,7 @@ import { type BrowserAdapter, CdpBroker, TabAttachTimeout, TabOpenerError, type 
 import { LeaseRequiredError, LockManager, TabLockedError } from './broker/lock-manager.ts'
 import { ensureCommittedNavigation, UncommittedNavigation } from './broker/navigation.ts'
 import { trackEvents } from './broker/tab-events.ts'
+import { type TidyOptions, tidyTabs } from './broker/tab-tidy.ts'
 import { configuredProvider, localEnv, providers } from './config/env.ts'
 import { type Command, LineParser } from './engine/dsl-parser.ts'
 import { OpenCodeServer } from './engine/opencode-server.ts'
@@ -33,6 +34,7 @@ import { type BrowserProfile, navigationWaits, profilePattern } from './types.ts
 
 const id = z.string().trim().min(1).max(256)
 const profile = z.string().regex(profilePattern).optional()
+const tidyInput = z.strictObject({ apply: z.boolean().optional(), profile, keepDeadLocal: z.boolean().optional() })
 const agent = z.object({ agentId: id })
 const sessionRoute = /^\/tabs\/([^/]+)\/(eval|cookies|focus)$/
 const sessionAgent = agent.strict()
@@ -223,11 +225,13 @@ export function createDaemon(
   {
     idleCloseMs = Number(process.env.SKYDIVE_BROWSER_IDLE_CLOSE_MS ?? 300_000),
     keepOpenCloseMs = Number(process.env.SKYDIVE_BROWSER_KEEP_OPEN_CLOSE_MS ?? 86_400_000),
+    tidyIntervalMs = Number(process.env.SKYDIVE_BROWSER_TIDY_INTERVAL_MS ?? 1_800_000),
   } = {},
 ) {
   for (const [name, ms] of Object.entries({
     SKYDIVE_BROWSER_IDLE_CLOSE_MS: idleCloseMs,
     SKYDIVE_BROWSER_KEEP_OPEN_CLOSE_MS: keepOpenCloseMs,
+    SKYDIVE_BROWSER_TIDY_INTERVAL_MS: tidyIntervalMs,
   })) {
     if (!Number.isInteger(ms) || ms < 0 || ms > 2 ** 31 - 1) throw new RangeError(`Invalid ${name}`)
   }
@@ -245,6 +249,37 @@ export function createDaemon(
   const checkingClose = new Map<string, symbol>()
   const retired = new Map<string, { registry: RefRegistry; epoch: number }>()
   let connection = new AbortController()
+  const blanks = new Set<string>()
+  let tidyTimer: NodeJS.Timeout | undefined
+  let tidying: ReturnType<typeof tidyTabs> | undefined
+
+  async function tidy(options: TidyOptions, background = false) {
+    if (tidying) throw new HttpError(409, 'Tab tidy in progress')
+    const signal = connection.signal
+    tidying = tidyTabs(
+      {
+        list: () => (adapter.listTidyTabs ?? adapter.listTabs).call(adapter, options.profile),
+        protectedTab: id =>
+          shutdown.signal.aborted || signal.aborted || locks.isLeased(id) || busy.has(id) || runs.has(id),
+        previousBlanks: background ? blanks : undefined,
+        async close(id) {
+          busy.add(id)
+          try {
+            await adapter.closeTab(id)
+            forget(id)
+          } finally {
+            busy.delete(id)
+          }
+        },
+      },
+      options,
+    )
+    try {
+      return await tidying
+    } finally {
+      tidying = undefined
+    }
+  }
 
   function detach(tabId: string, watchClose = false) {
     const state = observations.get(tabId)
@@ -268,6 +303,7 @@ export function createDaemon(
       return
     }
     const stale = connection
+    blanks.clear()
     connection = new AbortController()
     for (const id of new Set([...observations.keys(), ...closeListeners.keys()])) detach(id)
     stale.abort(new ActionDisconnected())
@@ -569,6 +605,7 @@ export function createDaemon(
     }
     if (req.method !== 'POST') throw new HttpError(404, 'Unknown route')
     const body = await readBody(req)
+    if (path === '/tabs/tidy') return tidy(tidyInput.parse(body))
     if (path === '/dsl' || path === '/stream') {
       const input = path === '/dsl' ? dsl.parse(body) : stream.parse(body)
       const { agentId } = input
@@ -992,6 +1029,11 @@ export function createDaemon(
     }
   })
   server.once('listening', () => {
+    if (tidyIntervalMs) {
+      tidyTimer = setInterval(() => {
+        if (!tidying) void tidy({ apply: true }, true).catch(() => blanks.clear())
+      }, tidyIntervalMs).unref()
+    }
     const env = localEnv()
     const provider = canonicalProvider(configuredProvider(env) ?? 'auto')
     if (provider === 'auto' || provider === 'openai-responses') pool?.start(env)
@@ -999,7 +1041,9 @@ export function createDaemon(
   return {
     server,
     async stop() {
+      clearInterval(tidyTimer)
       shutdown.abort()
+      await tidying?.catch(() => {})
       await pool?.stop()
       await new Promise<void>(resolve => server.close(() => resolve()))
       await Promise.allSettled([...streams.values()].map(run => run.work))

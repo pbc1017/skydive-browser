@@ -126,7 +126,8 @@ export async function dynamicFixture(
   const request = (path: string, body = {}) =>
     fetch(`http://127.0.0.1:${addr.port}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      // Keep Node 22's fetch keep-alive timers out of the next fixture's mock clock.
+      headers: { 'content-type': 'application/json', connection: 'close' },
       body: JSON.stringify({ agentId: 'a', ...body }),
     })
   const post = async (path: string, body = {}) => {
