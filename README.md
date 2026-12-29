@@ -184,6 +184,14 @@ To explore with a [provider](#providers), leave the tab open and run `node dist/
 
 For sign-in flows, the CLI also supports `browser_profiles`, `tab_focus`, `tab_eval 'document.title'` and `wait_url /callback 5000`. Pass `--agent ID --tab TARGET_ID` for the three tab commands.
 
+### Tab cleanup
+
+`skydive-browser tidy [--apply] [--profile name] [--keep-dead-local]` previews cleanup by default. Add `--apply` to close candidates. `POST /tabs/tidy` accepts `{ "apply": false, "profile": "default", "keepDeadLocal": false }` (all optional). Omit `profile` for all mapped profiles. Each entry in `profiles` reports `before`, `after`, `candidates` and `closed` counts without URLs.
+
+The daemon skips leased and busy tabs. It removes extra copies of identical full HTTP(S) URLs within each profile, completed authentication callbacks, `about:blank` pages and localhost or 127.0.0.1 pages whose ports refuse connections. `--keep-dead-local` skips the last category. Cleanup also applies to manually opened tabs and unleased `keepOpen` tabs.
+
+Automatic cleanup runs every 30 minutes (`SKYDIVE_BROWSER_TIDY_INTERVAL_MS=1800000`; set to `0` to disable). It requires two consecutive scans before closing a blank tab. Manual cleanup includes blank tabs immediately.
+
 ## Multi-Agent Leases
 
 Each MCP session gets its own agent ID. Give concurrent CLI users distinct `--agent` values.
