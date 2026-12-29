@@ -63,6 +63,52 @@ test('TabRouter: FIFO within target, overlapping intervals across targets, globa
   assert.throws(() => router.enqueue({ tab: 'other', action: 'snapshot' }))
 })
 
+test('TabRouter: fixed overflow in an attached desktop tab clears emulation without replaying clicks', async () => {
+  for (const [message, expected] of [
+    ['', undefined],
+    ['element is outside of the viewport', 'OUT_OF_BOUNDS'],
+    ['Timeout exceeded', 'ACTION_TIMEOUT'],
+  ] as const) {
+    const tabs = engineTabs('A')
+    const { tab, registry, watcher } = defined(tabs.get('A'))
+    await takeSnapshot(tab.session, registry, watcher.epoch)
+    const calls: string[] = []
+    const send = tab.session.send.bind(tab.session)
+    Object.assign(tab.session, {
+      async send(method: string, params: { width?: number }) {
+        if (method === 'Runtime.callFunctionOn') return { result: { value: true } }
+        if (method.startsWith('Emulation.')) {
+          calls.push(method)
+          if (method === 'Emulation.setDeviceMetricsOverride') assert.equal(params.width, 1640)
+          return {}
+        }
+        return send(method as 'Page.enable')
+      },
+    })
+    Object.assign(tab.page, {
+      viewportSize: () => null,
+      locator: () => ({
+        boundingBox: async () => ({ x: 1600, y: 0, width: 40, height: 20 }),
+        scrollIntoViewIfNeeded: async () => calls.push('scroll'),
+        isEnabled: async () => true,
+        count: async () => 1,
+        async click() {
+          calls.push('click')
+          if (message) throw Object.assign(new Error(message), { name: 'TimeoutError' })
+        },
+      }),
+    })
+    const result = await new TabRouter(tabs, options).enqueue({ tab: 'A', action: 'click', ref: 'e2' })
+    assert.equal(result.code, expected)
+    assert.deepEqual(calls, [
+      'scroll',
+      'Emulation.setDeviceMetricsOverride',
+      'click',
+      'Emulation.clearDeviceMetricsOverride',
+    ])
+  }
+})
+
 test('TabRouter: clicks preserve queued commands for HTTP query/hash changes only', async () => {
   const base = 'https://example.org/dashboard'
   for (const [initial, next, drops] of [
@@ -86,6 +132,7 @@ test('TabRouter: clicks preserve queued commands for HTTP query/hash changes onl
       url: frame.url,
       evaluateHandle: async () => ({ evaluate: async () => ({ moved: true }), dispose: async () => {} }),
       locator: () => ({
+        boundingBox: async () => null,
         async click() {
           url = next
           ;(page as unknown as EventEmitter).emit('framenavigated', frame)

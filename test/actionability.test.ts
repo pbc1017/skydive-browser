@@ -480,6 +480,56 @@ test('auto: Terra dispatches a complete line in Chromium while the Responses SSE
   assert.equal(result.metrics.commandsExecuted, 1)
 })
 
+test('a wide fixed header receives one trusted ref click and restores the viewport', async t => {
+  const { page, run, ref } = await fixture(
+    t,
+    `<header style="position:fixed;left:0;top:0;width:1900px;height:60px">
+      <a style="position:absolute;left:1600px" href="#offer"
+        onclick="this.textContent += ':' + event.isTrusted">Offer</a>
+    </header>`,
+  )
+  assert.equal(await page.evaluate(() => innerWidth), 1280)
+  assert.equal((await page.locator('a').boundingBox())?.x, 1600)
+  assert.equal((await run(`click ${ref('Offer')}`)).code, undefined)
+  assert.equal(await page.locator('a').textContent(), 'Offer:true')
+  assert.equal(await page.evaluate(() => location.hash), '#offer')
+  assert.equal(await page.evaluate(() => innerWidth), 1280)
+})
+
+test('expanding for a fixed link preserves overlay interception and restores on failure', async t => {
+  const { page, run, ref } = await fixture(
+    t,
+    `<a style="position:fixed;left:1600px" href="#blocked">Covered</a>
+    <div style="position:fixed;inset:0;z-index:5"></div>`,
+  )
+  assert.equal((await run(`click ${ref('Covered')}`)).code, 'OCCLUDED_BY_OVERLAY')
+  assert.deepEqual(await page.evaluate(() => [innerWidth, location.hash]), [1280, ''])
+})
+
+test('disabled and unreachable refs stay unclicked and trigger visual fallback', async t => {
+  const { page, state, ref } = await fixture(
+    t,
+    `<button disabled style="position:fixed;left:1600px">Disabled</button>
+    <a style="position:fixed;left:10000px" href="#parked">Parked</a>
+    <script>document.addEventListener('click', () => document.body.dataset.clicked = 'yes')</script>`,
+  )
+  const live = new ScriptedLiveSession([
+    [`t1 click ${ref('Disabled')}`],
+    [`t1 click ${ref('Parked')}`],
+    ['done checked'],
+  ])
+  const result = await new StreamOperator(new Map([['test', state]]), live).run('inspect', {
+    agentId: 'test',
+    assertOwner() {},
+  })
+  assert.deepEqual(
+    result.results.map(r => r.code),
+    ['ACTION_TIMEOUT', 'OUT_OF_BOUNDS'],
+  )
+  assert.match(defined(live.observations[2]).text, /\[VISUAL FALLBACK t1\]/)
+  assert.equal(await page.locator('body').getAttribute('data-clicked'), null)
+})
+
 test('trusted clicks reach the signed shadow node and associated labels of clipped toggles', async t => {
   const { page, run, ref } = await fixture(
     t,

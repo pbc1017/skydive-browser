@@ -92,7 +92,11 @@ class LoopGuard {
         this.clearStalls(tabId)
       } else if (
         ['click', 'type', 'select', 'hover'].includes(action) &&
-        (effect === 'unchanged' || code === 'AMBIGUOUS_OR_MISSING' || code === 'OCCLUDED_BY_OVERLAY')
+        (effect === 'unchanged' ||
+          code === 'AMBIGUOUS_OR_MISSING' ||
+          code === 'OCCLUDED_BY_OVERLAY' ||
+          code === 'OUT_OF_BOUNDS' ||
+          code === 'ACTION_TIMEOUT')
       ) {
         this.stalls.set(tabId, (this.stalls.get(tabId) ?? 0) + 1)
       }

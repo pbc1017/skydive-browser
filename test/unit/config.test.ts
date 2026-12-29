@@ -224,6 +224,7 @@ test('auto: a click interrupted during Playwright dispatch stays blocked after f
   let clicks = 0
   Object.assign(parent.page, {
     locator: () => ({
+      boundingBox: async () => null,
       click: async ({ signal }: { signal: AbortSignal }) => {
         clicks++
         started.resolve()
