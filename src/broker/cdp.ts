@@ -26,6 +26,7 @@ export interface BrowserAdapter {
   readTab?<T>(id: string, read: (tab: TabPage) => Promise<T>): Promise<T>
   profiles(): Promise<ProfileMap>
   listTabs(profile?: string): Promise<TabInfo[]>
+  listTidyTabs?(profile?: string): Promise<TabInfo[]>
   openTab(profile: string | undefined, url: string): Promise<TabPage>
   getPageByTargetId(targetId: string): Promise<TabPage>
   watchPopupTargets?(openerId: string, created: (targetId: string) => void): Promise<() => void>
@@ -324,7 +325,7 @@ class Connection {
     return contexts[profile] || undefined
   }
 
-  async listTabs(profile?: string) {
+  async listTidyTabs(profile?: string) {
     const targets = await this.targets()
     const contexts = await this.profiles(targets)
     const context = profile === undefined ? undefined : this.context(profile, contexts)
@@ -332,7 +333,7 @@ class Connection {
     for (const t of targets) {
       if (t.type === 'page' && (profile === undefined || context === t.browserContextId)) {
         const name = profile ?? Object.keys(contexts).find(n => contexts[n] === (t.browserContextId ?? ''))
-        tabs.push({ profile: name, tabId: t.targetId, title: safeText(t.title), url: safeUrl(t.url) })
+        tabs.push({ profile: name, tabId: t.targetId, title: t.title, url: t.url })
       }
     }
     return tabs
@@ -576,8 +577,12 @@ export class CdpBroker implements BrowserAdapter {
   profiles() {
     return this.read(c => c.profiles())
   }
-  listTabs(profile?: string) {
-    return this.read(c => c.listTabs(profile))
+  // Only tidy may compare raw URLs. Never expose this inventory through /tabs.
+  listTidyTabs(profile?: string) {
+    return this.read(c => c.listTidyTabs(profile))
+  }
+  async listTabs(profile?: string) {
+    return (await this.listTidyTabs(profile)).map(t => ({ ...t, title: safeText(t.title), url: safeUrl(t.url) }))
   }
   getPageByTargetId(id: string) {
     return this.read(c => c.getPageByTargetId(id))

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util'
+import type { TidyReport } from './broker/tab-tidy.ts'
 import { request } from './client.ts'
 import { configuredProvider } from './config/env.ts'
 
 const usage =
-  'Usage: skydive-browser daemon|mcp|status|dsl|stream|bench|browser_profiles|tab_focus|tab_eval|wait_url [--agent id] [--tab id ... | --url URL [--profile name] [--wait-until state] [--no-close-on-done]] [text]'
+  'Usage: skydive-browser daemon|mcp|status|dsl|stream|bench|browser_profiles|tab_focus|tab_eval|wait_url [--agent id] [--tab id ... | --url URL [--profile name] [--wait-until state] [--no-close-on-done]] [text]\n       skydive-browser tidy [--apply] [--profile name] [--keep-dead-local]'
 const {
   positionals: [command, ...args],
   values,
@@ -17,6 +18,8 @@ const {
     tab: { type: 'string', multiple: true },
     url: { type: 'string' },
     profile: { type: 'string' },
+    apply: { type: 'boolean' },
+    'keep-dead-local': { type: 'boolean' },
     'wait-until': { type: 'string' },
     'close-on-done': { type: 'boolean' },
     provider: { type: 'string' },
@@ -42,6 +45,28 @@ switch (values.help ? 'help' : command) {
   case 'browser_profiles':
     console.log(await request('/profiles'))
     break
+  case 'tidy': {
+    if (args.length) throw new Error(usage)
+    await (await import('./mcp.ts')).ensureDaemon()
+    const report: TidyReport = JSON.parse(
+      await request('/tabs/tidy', {
+        apply: values.apply,
+        profile: values.profile,
+        keepDeadLocal: values['keep-dead-local'],
+      }),
+    )
+    const format = (counts: Record<string, number>) =>
+      Object.entries(counts)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(' ')
+    for (const row of report.profiles) {
+      console.log(
+        `${row.profile} tabs=${row.before}->${row.after} candidates: ${format(row.candidates)}${values.apply ? ` closed: ${format(row.closed)}` : ' (dry-run)'}`,
+      )
+    }
+    if (!report.profiles.length) console.log('No mapped tabs')
+    break
+  }
   case 'tab_focus':
   case 'tab_eval':
   case 'wait_url': {
