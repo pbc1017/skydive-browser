@@ -16,6 +16,7 @@ export async function dynamicFixture(
   turns: string[] = [],
   onOpen?: (tab: TabPage) => void,
   factory?: Parameters<typeof createDaemon>[3],
+  options?: Parameters<typeof createDaemon>[5],
 ) {
   const locks = new LockManager()
   const pages = new Map<string, TabPage>()
@@ -63,6 +64,7 @@ export async function dynamicFixture(
           arguments?: [{ value: string }, ...unknown[]]
         },
       ) {
+        if (method === 'Page.bringToFront') return {}
         if (method === 'Accessibility.getFullAXTree') {
           const nodes = ['OK', 'Cancel', 'Delete', 'Message', 'Search', 'Details'].map((name, i) => ({
             nodeId: String(i + 1),
@@ -95,7 +97,8 @@ export async function dynamicFixture(
   const daemon = createDaemon(
     {
       profiles: async () => ({ alpha: 'ctx-1', beta: 'ctx-2' }),
-      listTabs: async () => [{ profile: 'alpha', tabId: 'parent', title: '', url: 'about:blank' }],
+      listTabs: async () =>
+        Array.from(pages.keys(), tabId => ({ profile: 'alpha', tabId, title: '', url: 'about:blank' })),
       getPageByTargetId: async id => defined(pages.get(id)),
       openTab: async (profile, url) => {
         assert.equal(url, 'about:blank')
@@ -111,6 +114,8 @@ export async function dynamicFixture(
     locks,
     undefined,
     factory ?? (() => live),
+    undefined,
+    options,
   )
   daemon.server.listen(0, '127.0.0.1')
   await once(daemon.server, 'listening')

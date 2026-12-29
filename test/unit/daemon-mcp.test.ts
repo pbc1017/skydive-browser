@@ -522,14 +522,17 @@ for (const flag of [undefined, 'true', '1']) {
 test('MCP stdio: stream controls, isolated identity and lease returned on EOF', async t => {
   isolatedEnv(t)
   const tab = fakeTab()
+  const closed: string[] = []
   const locks = new LockManager()
   const sessions: ScriptedLiveSession[] = []
   const daemon = createDaemon(
     {
       profiles: async () => ({ beta: 'ctx-2', alpha: 'ctx-1' }),
       listTabs: async () => [],
-      openTab: async () => tab,
-      closeTab: async () => {},
+      openTab: async profile => (profile ? { ...fakeTab(), tabId: profile } : tab),
+      closeTab: async id => {
+        closed.push(id)
+      },
       getPageByTargetId: async () => tab,
     },
     locks,
@@ -616,7 +619,10 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
       }
       assert.equal(sessions.at(-1)?.stats.interruptions, 1)
     }
+    await call('tab_open', { profile: 'alpha', url: 'about:blank', keepOpen: true })
+    await call('tab_open', { profile: 'beta', url: 'about:blank' })
     await client.close()
+    assert.deepEqual(closed, ['beta'])
     assert.equal(locks.listByAgent(agentId).length, 0)
     assert.equal(events.listenerCount('requestfailed'), 0)
   } finally {

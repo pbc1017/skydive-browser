@@ -191,11 +191,14 @@ Each MCP session gets its own agent ID. Give concurrent CLI users distinct `--ag
 1. `tab_open` opens and leases a background tab. For an existing tab, use `tab_list` to find its exact `tabId`, then `tab_claim`. Listing does not attach to pages.
 2. Pass `tabIds` in `t1`, `t2`, … order, or repeat `--tab TARGET_ID` in the CLI. Omitting the list selects all your leases. Actions run in order within a tab and concurrently across independent tabs.
 3. Renew with `tab_claim` before expiry (default 60 seconds, configurable via `ttlMs`). On a `409` or `423` lease conflict, wait or use another tab.
-4. `tab_close` requires a tab you opened and a continuous lease. Use `tab_release` for borrowed tabs or to leave a tab open. MCP shutdown releases leases. Leases coordinate cooperating agents; they provide no authentication or separate cookie stores.
+4. Use `tab_close` to close a tab you opened while you hold its lease. Temporary `tab_open` tabs close on MCP shutdown or five minutes after lease expiry (`SKYDIVE_BROWSER_IDLE_CLOSE_MS`).
+5. Use `keepOpen: true`, `tab_focus` or `tab_release` to keep a created tab across MCP shutdown. It closes after 24 hours without a lease (`SKYDIVE_BROWSER_KEEP_OPEN_CLOSE_MS`, default `86400000`). Set either daemon interval to `0` to disable its timer. `tab_claim` cancels the pending timer; a claim by another agent ends creator tracking.
+
+Borrowed tabs never close automatically. Leases coordinate cooperating agents; they provide no authentication or separate cookie stores.
 
 ### Local HTTP clients
 
-`GET /profiles` (MCP `browser_profiles`) returns `{ "profiles": [{ "name": "default", "cdpContextId": "", "connected": true }] }` for a browser with a single default context. Select a profile by `name`. `POST /tabs/open` (MCP `tab_open`) takes `agentId`, `url`, optional `profile` and `waitUntil` (`commit` by default, `domcontentloaded` or `load`). MCP supplies its own `agentId`. The same wait condition applies on navigation recovery.
+`GET /profiles` (MCP `browser_profiles`) returns `{ "profiles": [{ "name": "default", "cdpContextId": "", "connected": true }] }` for a browser with a single default context. Select a profile by `name`. `POST /tabs/open` (MCP `tab_open`) takes `agentId`, `url`, optional `profile`, `keepOpen` (default `false`) and `waitUntil` (`commit` by default, `domcontentloaded` or `load`). MCP supplies its own `agentId`. The same wait condition applies on navigation recovery.
 
 Use the exact `tabId` from open or claim in the path. Send only `agentId` and the fields below in the JSON body. Unknown fields return HTTP 400. Failures return HTTP 4xx/5xx and `{ "ok": false, "error": "..." }`.
 

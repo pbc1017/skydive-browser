@@ -16,7 +16,7 @@ export class TabLockedError extends Error {
 
 export class LeaseRequiredError extends Error {}
 
-export class LockManager extends EventEmitter<{ released: [tabId: string] }> {
+export class LockManager extends EventEmitter<{ released: [tabId: string, reason: 'expired' | 'released'] }> {
   private readonly leases = new Map<string, TabLease>()
   private readonly now: () => number
   private timer?: NodeJS.Timeout
@@ -26,9 +26,9 @@ export class LockManager extends EventEmitter<{ released: [tabId: string] }> {
     this.now = now
   }
 
-  private remove(tabId: string) {
+  private remove(tabId: string, reason: 'expired' | 'released' = 'released') {
     if (!this.leases.delete(tabId)) return false
-    this.emit('released', tabId)
+    this.emit('released', tabId, reason)
     return true
   }
 
@@ -39,7 +39,7 @@ export class LockManager extends EventEmitter<{ released: [tabId: string] }> {
     const now = this.now()
     let next = Infinity
     for (const [id, lease] of this.leases) {
-      if (lease.expiresAt <= now) this.remove(id)
+      if (lease.expiresAt <= now) this.remove(id, 'expired')
       else next = Math.min(next, lease.expiresAt)
     }
     if (next !== Infinity) {
@@ -52,7 +52,7 @@ export class LockManager extends EventEmitter<{ released: [tabId: string] }> {
     const lease = this.leases.get(tabId)
     const now = this.now()
     if (!lease || lease.expiresAt <= now) {
-      this.remove(tabId)
+      this.remove(tabId, 'expired')
       return
     }
     if (lease.agentId !== agentId) throw new TabLockedError(lease, now)
@@ -73,6 +73,11 @@ export class LockManager extends EventEmitter<{ released: [tabId: string] }> {
 
   assertAvailable(tabId: string, agentId: string) {
     this.lookup(tabId, agentId)
+  }
+
+  isLeased(tabId: string) {
+    const lease = this.leases.get(tabId)
+    return !!lease && lease.expiresAt > this.now()
   }
 
   assertOwner(tabId: string, agentId: string): TabLease {

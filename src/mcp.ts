@@ -78,12 +78,17 @@ export async function startMcp() {
     ['tab_list', 'List browser tabs without attaching.', { profile }, 'list'],
     [
       'tab_open',
-      'Open and lease a background tab. Set waitUntil to commit (default), domcontentloaded or load.',
-      { profile, url: z.string(), ttlMs, waitUntil },
+      'Open and lease a background tab (waitUntil defaults to commit). It closes on MCP shutdown or after 5 minutes unleased by default. With keepOpen: true, tab_focus or tab_release it survives shutdown and closes after 24 hours unleased (SKYDIVE_BROWSER_KEEP_OPEN_CLOSE_MS; 0 disables).',
+      { profile, url: z.string(), ttlMs, waitUntil, keepOpen: z.boolean().optional() },
       'open',
     ],
     ['tab_claim', 'Claim a tab or renew its lease.', { tabId, ttlMs }, 'claim'],
-    ['tab_focus', 'Bring an owned tab to the front for user interaction.', target, 'focus'],
+    [
+      'tab_focus',
+      'Bring a leased tab to the front. Tabs you opened get the keepOpen grace period (default 24h unleased).',
+      target,
+      'focus',
+    ],
     [
       'tab_eval',
       'Evaluate JavaScript immediately in a leased tab (awaitPromise, JSON result up to 1 MiB).',
@@ -102,8 +107,18 @@ export async function startMcp() {
       },
       'cookies',
     ],
-    ['tab_release', 'Release a lease; leave the tab open.', target, 'release'],
-    ['tab_close', 'Close a tab you opened and still lease.', target, 'close'],
+    [
+      'tab_release',
+      'Release the lease. Tabs you opened survive MCP shutdown and close after 24h unleased by default.',
+      target,
+      'release',
+    ],
+    [
+      'tab_close',
+      'Close a tab you opened and currently lease. Reclaim an expired temporary tab during its grace period first.',
+      target,
+      'close',
+    ],
     [
       'tab_snapshot',
       'Read AX refs and epoch. Optionally return only changes.',

@@ -97,7 +97,7 @@ async function broker(t: TestContext, makeLive?: Parameters<typeof createDaemon>
     },
     disconnect() {
       notify()
-      notify(new Set(['target']))
+      notify(new Set(present ? ['target'] : []))
     },
     remove() {
       present = false
@@ -106,7 +106,7 @@ async function broker(t: TestContext, makeLive?: Parameters<typeof createDaemon>
   }
 }
 
-test('MCP: an expired lease can be reclaimed but cannot close the tab after reconnect', async t => {
+test('MCP: reclaiming during grace preserves close rights across reconnect', async t => {
   const b = await broker(t)
   const client = new Client({ name: 'lease-test', version: '1' })
   try {
@@ -130,13 +130,23 @@ test('MCP: an expired lease can be reclaimed but cannot close the tab after reco
     b.page.emit('close')
     b.disconnect()
     b.advance(1000)
-    assert.ok((await client.callTool({ name: 'tab_close', arguments: { tabId } })).isError)
-    assert.deepEqual(b.closed, [])
-    assert.deepEqual(await call('tab_release', { tabId }), { released: true })
+    assert.deepEqual(await call('tab_close', { tabId }), { closed: true })
+    assert.deepEqual(b.closed, [tabId])
     assert.deepEqual(b.locks.listByAgent(agentId), [])
   } finally {
     await client.close()
   }
+})
+
+test('reconnect prunes a missing target even after its lease expired', async t => {
+  const b = await broker(t)
+  const { agentId } = await (await b.post('/tabs/open', { url: 'about:blank', ttlMs: 100 })).json()
+  b.advance(101)
+  assert.deepEqual(b.locks.listByAgent(agentId), [])
+  b.remove()
+  b.disconnect()
+  assert.equal((await b.post(`/agents/${agentId}/release-all`)).status, 200)
+  assert.deepEqual(b.closed, [])
 })
 
 test('the creator can still close a leased target after reconnect', async t => {

@@ -56,6 +56,7 @@ const claim = agent.extend({
     .default(60_000),
 })
 const open = claim.extend({
+  keepOpen: z.boolean().default(false),
   profile,
   waitUntil: z.enum(navigationWaits).default('commit'),
   url: z
@@ -205,6 +206,12 @@ interface StreamRun {
   work?: Promise<unknown>
 }
 
+interface CreatedTab {
+  agentId: string
+  keepOpen: boolean
+  timer?: NodeJS.Timeout
+}
+
 export function createDaemon(
   adapter: BrowserAdapter,
   locks = new LockManager(),
@@ -213,9 +220,21 @@ export function createDaemon(
     ...args: Parameters<typeof liveProvider>
   ) => ReturnType<typeof liveProvider> | StreamingProvider = liveProvider,
   openCode = new OpenCodeServer(),
+  {
+    idleCloseMs = Number(process.env.SKYDIVE_BROWSER_IDLE_CLOSE_MS ?? 300_000),
+    keepOpenCloseMs = Number(process.env.SKYDIVE_BROWSER_KEEP_OPEN_CLOSE_MS ?? 86_400_000),
+  } = {},
 ) {
+  for (const [name, ms] of Object.entries({
+    SKYDIVE_BROWSER_IDLE_CLOSE_MS: idleCloseMs,
+    SKYDIVE_BROWSER_KEEP_OPEN_CLOSE_MS: keepOpenCloseMs,
+  })) {
+    if (!Number.isInteger(ms) || ms < 0 || ms > 2 ** 31 - 1) throw new RangeError(`Invalid ${name}`)
+  }
   const observations = new Map<string, Observation>()
-  const createdBy = new Map<string, string>()
+  const createdTabs = new Map<string, CreatedTab>()
+  const dslCreatedBy = new Map<string, string>()
+  const closeListeners = new Map<string, () => void>()
   const busy = new Set<string>()
   const runs = new Map<string, Promise<void>>()
   const streams = new Map<string, StreamRun>()
@@ -227,7 +246,7 @@ export function createDaemon(
   const retired = new Map<string, { registry: RefRegistry; epoch: number }>()
   let connection = new AbortController()
 
-  function detach(tabId: string) {
+  function detach(tabId: string, watchClose = false) {
     const state = observations.get(tabId)
     if (state) {
       observations.delete(tabId)
@@ -237,25 +256,69 @@ export function createDaemon(
     }
     diagnostics.get(tabId)?.dispose()
     diagnostics.delete(tabId)
+    if (!watchClose) closeListeners.get(tabId)?.()
   }
 
   const unsubscribe = adapter.onConnectionChange?.(targets => {
     checkingClose.clear()
     if (targets) {
       locks.prune(targets)
+      for (const id of createdTabs.keys()) if (!targets.has(id)) forget(id)
       for (const id of retired.keys()) if (!targets.has(id)) retired.delete(id)
       return
     }
     const stale = connection
     connection = new AbortController()
-    for (const id of new Set([...observations.keys(), ...diagnostics.keys()])) detach(id)
+    for (const id of new Set([...observations.keys(), ...closeListeners.keys()])) detach(id)
     stale.abort(new ActionDisconnected())
   })
 
-  function discard(tabId: string) {
-    checkingClose.delete(tabId)
-    createdBy.delete(tabId)
-    detach(tabId)
+  function forget(tabId: string) {
+    clearTimeout(createdTabs.get(tabId)?.timer)
+    createdTabs.delete(tabId)
+    if (!diagnostics.has(tabId)) closeListeners.get(tabId)?.()
+  }
+
+  async function autoClose(tabId: string) {
+    forget(tabId)
+    const reserved = !busy.has(tabId)
+    busy.add(tabId)
+    try {
+      await adapter.closeTab(tabId).catch(() => {})
+    } finally {
+      if (reserved) busy.delete(tabId)
+    }
+  }
+
+  function scheduleClose(tabId: string, tab: CreatedTab) {
+    clearTimeout(tab.timer)
+    const delay = tab.keepOpen ? keepOpenCloseMs : idleCloseMs
+    if (!delay || shutdown.signal.aborted) return
+    tab.timer = setTimeout(() => {
+      if (createdTabs.get(tabId) !== tab || locks.isLeased(tabId)) return
+      if (busy.has(tabId) || runs.has(tabId)) return scheduleClose(tabId, tab)
+      void autoClose(tabId)
+    }, delay).unref()
+  }
+
+  function keepCreatedTab(tabId: string, agentId: string) {
+    const tab = createdTabs.get(tabId)
+    if (!tab || tab.agentId !== agentId || tab.keepOpen) return
+    tab.keepOpen = true
+    // Focus can finish after expiry, and release can hand off an already idle tab.
+    if (!locks.isLeased(tabId)) scheduleClose(tabId, tab)
+  }
+
+  function discard(tabId: string, reason: 'expired' | 'released') {
+    const tab = createdTabs.get(tabId)
+    const idle = tab && (reason === 'expired' || tab.keepOpen)
+    if (idle) scheduleClose(tabId, tab)
+    else {
+      checkingClose.delete(tabId)
+      forget(tabId)
+    }
+    dslCreatedBy.delete(tabId)
+    detach(tabId, idle)
     retired.delete(tabId)
   }
   locks.on('released', discard)
@@ -263,12 +326,16 @@ export function createDaemon(
   function listen(tab: TabPage) {
     const { tabId, page } = tab
     if (diagnostics.has(tabId)) return
+    closeListeners.get(tabId)?.()
     checkingClose.delete(tabId)
     const events = trackEvents(tab)
     const log = collectDiagnostics(page)
     const close = async () => {
-      if (diagnostics.get(tabId) !== entry) return
-      if (!adapter.onConnectionChange) return locks.forceRelease(tabId)
+      if (closeListeners.get(tabId) !== unwatch) return
+      if (!adapter.onConnectionChange) {
+        forget(tabId)
+        return locks.forceRelease(tabId)
+      }
       // Playwright can close a detached page before reporting a CDP disconnect.
       // Only a missing target ends the lease. A later claim or reconnect wins.
       detach(tabId)
@@ -277,12 +344,19 @@ export function createDaemon(
       const tabs = await adapter.listTabs().catch(() => undefined)
       if (checkingClose.get(tabId) !== check) return
       checkingClose.delete(tabId)
-      if (tabs && !tabs.some(t => t.tabId === tabId)) locks.forceRelease(tabId)
+      if (tabs && !tabs.some(t => t.tabId === tabId)) {
+        forget(tabId)
+        locks.forceRelease(tabId)
+      }
     }
+    function unwatch() {
+      page.off('close', close)
+      closeListeners.delete(tabId)
+    }
+    closeListeners.set(tabId, unwatch)
     const entry = {
       ...log,
       dispose() {
-        page.off('close', close)
         events.dispose()
         log.dispose()
       },
@@ -354,8 +428,9 @@ export function createDaemon(
   }
 
   async function closeCreatedTab(tabId: string, agentId: string) {
-    if (createdBy.get(tabId) !== agentId) return false
+    if (createdTabs.get(tabId)?.agentId !== agentId && dslCreatedBy.get(tabId) !== agentId) return false
     await adapter.closeTab(tabId)
+    forget(tabId)
     locks.forceRelease(tabId)
     return true
   }
@@ -389,7 +464,7 @@ export function createDaemon(
         state.recovered = recovered
         signal.throwIfAborted()
         locks.renew(tabId, agentId, 60_000)
-        createdBy.set(tabId, agentId)
+        dslCreatedBy.set(tabId, agentId)
         adopted.add(tabId)
         return state
       } catch (error) {
@@ -637,7 +712,7 @@ export function createDaemon(
           return { ...result, tabId }
         } finally {
           // The scheduler still reserves this exact new target even after release-all.
-          if (!keep && (createdBy.has(tabId) || lifetime.aborted)) {
+          if (!keep && (dslCreatedBy.has(tabId) || lifetime.aborted)) {
             try {
               if (!tab.page.isClosed()) await adapter.closeTab(tabId)
             } finally {
@@ -695,7 +770,7 @@ export function createDaemon(
       try {
         // Reserve the new tab through navigation; start the requested TTL on success.
         const lease = locks.claim(tabId, input.agentId, input.url === 'about:blank' ? input.ttlMs : 35000)
-        createdBy.set(tabId, input.agentId)
+        createdTabs.set(tabId, { agentId: input.agentId, keepOpen: input.keepOpen })
         listen(tab)
         if (input.url === 'about:blank') return lease
         try {
@@ -712,8 +787,10 @@ export function createDaemon(
           return { ...locks.renew(tabId, input.agentId, input.ttlMs), recovered }
         } catch (error) {
           // Never propagate Playwright's URL-bearing error or leave an orphan.
+          const tracked = createdTabs.has(tabId)
+          forget(tabId)
           locks.forceRelease(tabId)
-          await adapter.closeTab(tabId).catch(() => {})
+          if (tracked) await adapter.closeTab(tabId).catch(() => {})
           if (error instanceof UncommittedNavigation) throw error
           throw new HttpError(502, 'Initial navigation failed')
         }
@@ -725,6 +802,11 @@ export function createDaemon(
     if (all?.[1]) {
       const owner = id.parse(decodeURIComponent(all[1]))
       for (const run of streams.values()) if (run.agentId === owner && run.work) run.controller.abort()
+      const closing = []
+      for (const [tabId, tab] of createdTabs) {
+        if (tab.agentId === owner && !tab.keepOpen) closing.push(autoClose(tabId))
+      }
+      await Promise.all(closing)
       return { released: locks.releaseAllForAgent(owner) }
     }
     const action = sessionRoute.exec(path)
@@ -746,6 +828,7 @@ export function createDaemon(
           requireOwner(tabId, input.agentId)
           if (input.op !== 'cookies') observations.get(tabId)?.cache?.invalidate()
           const result = await Promise.race([dispatchSessionAction(tab.session, input), timeout.promise])
+          if (input.op === 'focus') keepCreatedTab(tabId, input.agentId)
           requireOwner(tabId, input.agentId)
           return result
         } finally {
@@ -779,10 +862,18 @@ export function createDaemon(
         locks.assertAvailable(tabId, agentId)
         const tab = diagnostics.has(tabId) ? undefined : await adapter.getPageByTargetId(tabId)
         const lease = locks.claim(tabId, agentId, ttlMs)
+        const created = createdTabs.get(tabId)
+        if (created?.agentId === agentId) {
+          clearTimeout(created.timer)
+          created.timer = undefined
+        } else forget(tabId)
         if (tab) listen(tab)
         return lease
       }
-      if (op === 'release') return { released: locks.release(tabId, agentId) }
+      if (op === 'release') {
+        keepCreatedTab(tabId, agentId)
+        return { released: locks.release(tabId, agentId) }
+      }
       locks.assertOwner(tabId, agentId)
       if (op === 'close') {
         if (!(await closeCreatedTab(tabId, agentId))) throw new HttpError(409, 'Cannot close a borrowed tab')
@@ -917,6 +1008,8 @@ export function createDaemon(
       unsubscribe?.()
       checkingClose.clear()
       locks.off('released', discard)
+      for (const id of createdTabs.keys()) forget(id)
+      for (const unwatch of closeListeners.values()) unwatch()
       for (const log of diagnostics.values()) log.dispose()
       diagnostics.clear()
       await openCode.close()
