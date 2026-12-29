@@ -316,8 +316,43 @@ interface ActionContext {
 }
 
 type ActionOutcome =
-  | { failure: 'OCCLUDED_BY_OVERLAY' | 'STALE_EPOCH' | 'INVALID_UPLOAD_PATH' }
+  | { failure: 'OCCLUDED_BY_OVERLAY' | 'STALE_EPOCH' | 'INVALID_UPLOAD_PATH' | 'OUT_OF_BOUNDS' }
   | { value: unknown; effect: ActionEffect; code?: string }
+
+async function clickPinned(target: Locator, { tab: { page, session }, timeout, valid }: ActionContext) {
+  const [initial, { cssVisualViewport: view }] = await Promise.all([
+    target.boundingBox(timeout),
+    session.send('Page.getLayoutMetrics'),
+  ])
+  const beyond = (box: Rect) => box.x >= view.clientWidth || box.y >= view.clientHeight
+  const click = async () => {
+    if (!valid()) return 'STALE_EPOCH' as const
+    await target.click(timeout)
+  }
+  if (!initial || !beyond(initial)) return click()
+  await target.scrollIntoViewIfNeeded(timeout)
+  const box = await target.boundingBox(timeout)
+  if (!box || !beyond(box) || !(await target.isEnabled(timeout))) return click()
+
+  // Fixed content can remain beyond the scroll range. Expose it for one
+  // native click, including Playwright's stability and pointer interception checks.
+  const width = Math.ceil(Math.max(view.clientWidth, box.x + box.width))
+  const height = Math.ceil(Math.max(view.clientHeight, box.y + box.height))
+  // Bound emulation for far-offscreen parking positions.
+  if (width > 8192 || height > 8192) return 'OUT_OF_BOUNDS'
+  if (!valid()) return 'STALE_EPOCH'
+  const original = page.viewportSize()
+  try {
+    if (original) await page.setViewportSize({ width, height })
+    else
+      await session.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false })
+    return await click()
+  } finally {
+    // CDP-attached desktop tabs have no Playwright viewport to restore.
+    if (original) await page.setViewportSize(original)
+    else await session.send('Emulation.clearDeviceMetricsOverride')
+  }
+}
 
 export async function runPageAction(cmd: PageAction, context: ActionContext): Promise<ActionOutcome> {
   const {
@@ -355,9 +390,11 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
         else throw error
       }
       break
-    case 'click':
-      await pin(0).click(timeout)
+    case 'click': {
+      const failure = await clickPinned(pin(0), context)
+      if (failure) return { failure }
       break
+    }
     case 'type':
       await pin(0).fill(cmd.text, timeout)
       break

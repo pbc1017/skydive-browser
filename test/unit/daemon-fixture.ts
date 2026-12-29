@@ -46,6 +46,7 @@ export async function dynamicFixture(
         const id = pins.get(selector.split(' >> ')[0] ?? '')
         assert.ok(id)
         return {
+          boundingBox: async () => null,
           hover: async () => {},
           press: (key: string) => tab.page.keyboard.press(key),
           click: async () => {

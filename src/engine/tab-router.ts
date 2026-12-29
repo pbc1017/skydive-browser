@@ -555,9 +555,13 @@ export class TabRouter {
       if (this.blocked.has(tabId) && before !== watcher.epoch) return await fail('STALE_EPOCH')
       if (ref && error instanceof Error) {
         if (inChild && !state.tab.frames?.get(ref.frameId)) return await fail('AMBIGUOUS_OR_MISSING')
-        if (/intercepts pointer events|not visible|outside of the viewport|not in the viewport/i.test(error.message)) {
+        if (/intercepts pointer events|not visible/i.test(error.message)) {
           return await fail('OCCLUDED_BY_OVERLAY')
         }
+        if (/outside (?:of )?(?:the )?viewport|not in (?:the )?viewport/i.test(error.message))
+          return await fail('OUT_OF_BOUNDS')
+        if (action === 'click' && error.name === 'TimeoutError' && (await pins[0]?.count()) === 1)
+          return await fail('ACTION_TIMEOUT')
         if (
           error.name === 'TimeoutError' ||
           /strict mode violation|No node (?:found for given backend|with given) id|could not find node|not attached|detached|not a <select>/i.test(

@@ -48,6 +48,8 @@ export function fakeTab(frameUrl = 'https://example.org/'): TabPage {
   const session = Object.assign(new EventEmitter(), {
     async send(method: string) {
       switch (method) {
+        case 'Page.getLayoutMetrics':
+          return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } }
         case 'Runtime.releaseObject':
           return {}
         case 'Page.getFrameTree':
