@@ -9,6 +9,7 @@ async function fixture(t: TestContext, idleCloseMs?: number, keepOpenCloseMs?: n
   const api = await dynamicFixture(t, [], tab => pages.set(tab.tabId, tab.page as unknown as EventEmitter), undefined, {
     idleCloseMs,
     keepOpenCloseMs,
+    tidyIntervalMs: 0,
   })
   const open = (profile: string, keepOpen = false) =>
     api.post('/tabs/open', { profile, url: 'about:blank', ttlMs: 100, ...(keepOpen && { keepOpen }) })
