@@ -32,14 +32,6 @@ export function measureLayout() {
 // an entirely different element under the pointer.
 function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number; report: boolean }) {
   const roots: (Document | ShadowRoot)[] = [document]
-  let hit = document.elementFromPoint(x, y)
-  while (hit?.shadowRoot) {
-    const root = hit.shadowRoot
-    const inner = root.elementFromPoint(x, y)
-    if (!inner || inner === hit) break
-    roots.push(root)
-    hit = inner
-  }
   function parent(el: Element): Element | null {
     if (el.assignedSlot || el.parentElement) return el.assignedSlot ?? el.parentElement
     const root = el.getRootNode()
@@ -47,14 +39,22 @@ function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number
   }
   const viewport = document.scrollingElement ?? document.documentElement
   const limit = (el: Element) => (dx ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight)
-  let pane = viewport
-  for (let el = hit; el && el !== viewport; el = parent(el)) {
-    const style = getComputedStyle(el)
-    if (limit(el) > 0 && /^(auto|scroll|overlay)$/.test(dx ? style.overflowX : style.overflowY)) {
-      pane = el
-      break
+  function paneAt(x: number, y: number, collectRoots = false) {
+    let hit = document.elementFromPoint(x, y)
+    while (hit?.shadowRoot) {
+      const root = hit.shadowRoot
+      const inner = root.elementFromPoint(x, y)
+      if (!inner || inner === hit) break
+      if (collectRoots) roots.push(root)
+      hit = inner
     }
+    for (let el = hit; el && el !== viewport; el = parent(el)) {
+      const style = getComputedStyle(el)
+      if (limit(el) > 0 && /^(auto|scroll|overlay)$/.test(dx ? style.overflowX : style.overflowY)) return el
+    }
+    return viewport
   }
+  const pane = paneAt(x, y, true)
   const left = pane.scrollLeft,
     top = pane.scrollTop
   const pageX = scrollX,
@@ -101,6 +101,34 @@ function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number
     return headings
   }
 
+  // Only inspect alternatives after a stationary wheel. Return viewport
+  // coordinates, never page text or selectors.
+  function alternatives() {
+    const points: { x: number; y: number }[] = []
+    const scopes: (Document | ShadowRoot)[] = [document]
+    let remaining = 5000
+    for (const scope of scopes) {
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT)
+      for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+        if (--remaining < 0) return points
+        if (!(el instanceof HTMLElement)) continue
+        if (el.shadowRoot) scopes.push(el.shadowRoot)
+        if (el === pane || el === viewport || limit(el) <= 0) continue
+        const style = getComputedStyle(el)
+        if (!/^(auto|scroll|overlay)$/.test(dx ? style.overflowX : style.overflowY) || !visible(el)) continue
+        const offset = dx ? el.scrollLeft : el.scrollTop
+        const min = dx && style.direction === 'rtl' ? -limit(el) : 0
+        if ((dx || dy) > 0 ? offset >= min + limit(el) : offset <= min) continue
+        const box = el.getBoundingClientRect()
+        const x = Math.floor((Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2)
+        const y = Math.floor((Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2)
+        if (paneAt(x, y) === el) points.push({ x, y })
+        if (points.length === 3) return points
+      }
+    }
+    return points
+  }
+
   // CDP can acknowledge a wheel before the compositor applies it. Only a
   // canceled wheel is safe to replace, even if the offsets still look unchanged.
   let wheel: WheelEvent | undefined
@@ -127,11 +155,69 @@ function prepareWheel({ x, y, dx, dy, report }: Point & { dx: number; dy: number
     const target = pageMoved && !paneMoved() ? viewport : pane
     return {
       moved: pageMoved || paneMoved(),
+      alternatives: !pageMoved && !paneMoved() ? alternatives() : [],
       scrolled: { x: target.scrollLeft, y: target.scrollTop, maxScroll: limit(target) },
       visibleHeadings: report ? headingsAfterWheel() : [],
     }
   }
   return { finish, dispose: () => window.removeEventListener('wheel', capture, true) }
+}
+
+const guidance = {
+  modal_dialog: 'Handle the active dialog or dismiss it if appropriate.',
+  loading_mask: 'Wait briefly and check again after loading.',
+  sticky_header: 'Adjust scroll to expose the target below the header.',
+  banner_overlay: 'Inspect or scroll around the banner. Do not consent without authorization.',
+  not_visible: 'Scroll into view or expand the enclosing panel.',
+  no_box: 'Expand the enclosing panel or scroll to render the target.',
+  unknown: 'Use peek to inspect the obstruction.',
+}
+
+// Post-failure diagnostics only. Never gate or retry Playwright input here.
+export async function obstructionHint(target?: Locator) {
+  const reason = await target
+    ?.evaluate(
+      el => {
+        const box = el.getBoundingClientRect()
+        if (!box.width || !box.height) return 'no_box'
+        if (!el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return 'not_visible'
+        const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2
+        const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2
+        let hit = document.elementFromPoint(x, y)
+        if (!hit) return 'not_visible'
+        while (hit.shadowRoot) {
+          const inner = hit.shadowRoot.elementFromPoint(x, y)
+          if (!inner || inner === hit) break
+          hit = inner
+        }
+        let fallback = 'unknown'
+        while (hit && hit !== document.body && hit !== document.documentElement && !hit.contains(el)) {
+          if (hit.matches('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]')) return 'modal_dialog'
+          const markers = `${hit.id} ${hit.getAttribute('class')} ${hit.getAttribute('aria-label')}`
+          if (
+            hit.matches('progress,[role=progressbar],[aria-busy=true]') ||
+            /loading|spinner|skeleton|loader/i.test(markers) ||
+            hit.querySelector('progress,[role=progressbar],[aria-busy=true], [class*=spinner i], [class*=skeleton i]')
+          )
+            return 'loading_mask'
+          const rect = hit.getBoundingClientRect()
+          if (/cookie|consent/i.test(markers)) return 'banner_overlay'
+          if (/^(fixed|sticky)$/.test(getComputedStyle(hit).position)) {
+            if (rect.top > 0 && rect.bottom >= innerHeight - 1) fallback = 'banner_overlay'
+            else if (hit.matches('header,nav,[role=navigation]') || (rect.top <= 1 && rect.height < innerHeight / 2))
+              fallback = 'sticky_header'
+          }
+          const root = hit.getRootNode()
+          hit = hit.parentElement ?? (root instanceof ShadowRoot ? root.host : null)
+        }
+        return fallback
+      },
+      undefined,
+      { timeout: 300 },
+    )
+    .catch(() => undefined)
+  const key = reason && Object.hasOwn(guidance, reason) ? (reason as keyof typeof guidance) : 'unknown'
+  return `${key}: ${guidance[key]}`
 }
 
 // Check both the supplied and canonical names. In particular, never send a
@@ -373,6 +459,7 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
   }
   let value: unknown
   let code: string | undefined
+  let hint: string | undefined
   let effect: ActionEffect = 'unknown'
   switch (cmd.action) {
     case 'dialog':
@@ -447,6 +534,8 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
           continue
         }
         effect = result.moved ? 'changed' : 'unchanged'
+        if (!result.moved && result.alternatives.length)
+          hint = `Moved 0px. Inspect inner panes: ${result.alternatives.map(p => `scroll_xy ${p.x} ${p.y} ${direction} ${px}`).join(' or ')}`
         if (report) value = { scrolled: result.scrolled, visibleHeadings: result.visibleHeadings.map(safeText) }
         break
       }
@@ -505,5 +594,5 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
       else await page.keyboard.press(cmd.key)
       break
   }
-  return { value, code, effect }
+  return { value, code, effect, hint }
 }

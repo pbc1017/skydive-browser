@@ -4,7 +4,18 @@ import sharp from 'sharp'
 import type { TabPage } from '../broker/cdp.ts'
 import type { SignedRef } from '../types.ts'
 
-export class InvalidPeekTarget extends Error {}
+export class InvalidPeekTarget extends Error {
+  readonly hint: string
+
+  constructor({ clientWidth, clientHeight }: { clientWidth: number; clientHeight: number }) {
+    super('Invalid peek target')
+    this.hint =
+      'Use peek for the full viewport.' +
+      (clientWidth >= 16 && clientHeight >= 16
+        ? ` Or use peek_xy 0 0 ${Math.min(320, Math.floor(clientWidth))} ${Math.min(240, Math.floor(clientHeight))} for the top left.`
+        : '')
+  }
+}
 
 // A large embedded editor or SVG map can expose only its toolbar to AX.
 export async function hasVisualPanel(tab: TabPage) {
@@ -167,11 +178,11 @@ export async function captureFrame(
     width = Math.min(rect.width, viewport.clientWidth - x)
     height = Math.min(rect.height, viewport.clientHeight - y)
     if (![x, y, rect.width, rect.height].every(Number.isFinite) || x < 0 || y < 0 || width < 16 || height < 16) {
-      throw new InvalidPeekTarget()
+      throw new InvalidPeekTarget(viewport)
     }
   } else if (target) {
     const box = await target.boundingBox({ timeout: 3000 })
-    if (!box) throw new InvalidPeekTarget()
+    if (!box) throw new InvalidPeekTarget(viewport)
     ;({ x, y, width, height } = box)
   } else if (ref || selector) {
     let backendNodeId = ref?.backendNodeId
@@ -179,11 +190,11 @@ export async function captureFrame(
       const { root } = await session.send('DOM.getDocument', { depth: 0 })
       const { nodeIds } = await session.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector }).catch(error => {
         if (error instanceof Error && /DOM Error while querying|invalid selector/i.test(error.message)) {
-          throw new InvalidPeekTarget()
+          throw new InvalidPeekTarget(viewport)
         }
         throw error
       })
-      if (nodeIds.length !== 1) throw new InvalidPeekTarget()
+      if (nodeIds.length !== 1) throw new InvalidPeekTarget(viewport)
       backendNodeId = (await session.send('DOM.describeNode', { nodeId: nodeIds[0] })).node.backendNodeId
     }
     if (waitForCanvas) {
@@ -200,7 +211,14 @@ export async function captureFrame(
         }
       }
     }
-    const { model } = await session.send('DOM.getBoxModel', { backendNodeId })
+    let model: { border: number[] }
+    try {
+      ;({ model } = await session.send('DOM.getBoxModel', { backendNodeId }))
+    } catch (error) {
+      if (error instanceof Error && /could not compute box model/i.test(error.message))
+        throw new InvalidPeekTarget(viewport)
+      throw error
+    }
     const xs = model.border.filter((_, i) => i % 2 === 0)
     const ys = model.border.filter((_, i) => i % 2 === 1)
     x = Math.min(...xs) - padding
@@ -216,7 +234,7 @@ export async function captureFrame(
     width = right - x
     height = bottom - y
   }
-  if (width <= 0 || height <= 0) throw new InvalidPeekTarget()
+  if (width <= 0 || height <= 0) throw new InvalidPeekTarget(viewport)
   const clip = { x, y, width, height }
   const overview = !rect && !target && !ref && !selector
   const longEdge = overview ? (visibleOnly ? 768 : 960) : visibleOnly ? 960 : 1280

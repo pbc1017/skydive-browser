@@ -222,7 +222,12 @@ async function fixture(first = new Control(), second = new Control()) {
     },
     evaluate: async (fn: unknown) => (typeof fn === 'string' ? false : 2),
     evaluateHandle: async () => ({
-      evaluate: async () => ({ moved: false, scrolled: { x: 0, y: 0, maxScroll: 0 }, visibleHeadings: [] }),
+      evaluate: async () => ({
+        moved: false,
+        alternatives: [],
+        scrolled: { x: 0, y: 0, maxScroll: 0 },
+        visibleHeadings: [],
+      }),
       dispose: async () => {},
     }),
     locator(selector: string) {
@@ -396,9 +401,10 @@ test('select: native value or label matching, missing option and wrong element',
     ])
   }
   assert.equal(state.watcher.epoch, 1)
-  for (const line of ['select e1 "blue"', 'select e1 "absent"', 'select e2 "Blue"']) {
+  for (const line of ['select e1 "blue"', 'select e1 "absent"']) {
     assert.equal((await run(line)).code, 'AMBIGUOUS_OR_MISSING')
   }
+  assert.equal((await run('select e2 "Blue"')).code, 'CUSTOM_DROPDOWN')
   assert.deepEqual(select.events, [])
 })
 

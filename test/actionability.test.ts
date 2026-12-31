@@ -1208,8 +1208,76 @@ test('cloning a pinned button during a retry never transfers the click', async t
       }).observe(button, { attributes: true, attributeFilter: ['data-skydive-pin'] })
     </script>`,
   )
-  assert.equal((await run(`click ${ref('Original')}`)).code, 'AMBIGUOUS_OR_MISSING')
+  const result = await run(`click ${ref('Original')}`)
+  assert.equal(result.code, 'AMBIGUOUS_OR_MISSING')
+  assert.match(defined(result.hint), /candidate: e\d+.*do not repeat/)
   assert.equal(await page.locator('body').getAttribute('data-clicked'), null)
+})
+
+test('retired refs recover only matching landmarks and distinguish stale alternatives', async t => {
+  const { page, state, ref, run } = await fixture(
+    t,
+    '<main><button>Save</button></main><nav><button>Save</button></nav>',
+  )
+  const old = ref('Save')
+  await page.locator('main').evaluate(el => {
+    el.innerHTML = '<button>Save</button><button>Save</button>'
+  })
+  const current = await observe(state)
+  const ids = current.nodes.filter(n => n.name === 'Save' && n.landmark === 'main').map(n => n.ref)
+  assert.equal(ids.length, 2)
+  assert.equal(state.registry.get(old), undefined)
+  const missing = await run(`click ${old}`)
+  assert.ok(missing.hint?.includes(`multiple candidates: ${ids.join(', ')}.`))
+  const command = parseLine(`t1@v99 click ${old}`)
+  assert.ok('tab' in command)
+  const router = new TabRouter(new Map([['test', state]]), { agentId: 'test', assertOwner() {} })
+  const stale = await router.enqueue(command)
+  assert.equal(stale.code, 'STALE_EPOCH')
+  assert.equal(stale.hint, missing.hint)
+})
+
+test('custom dropdown and invalid peek targets explain the next DSL action', async t => {
+  const { run, ref } = await fixture(t, '<button role=combobox aria-label=Color></button><div hidden></div>')
+  const result = await run(`select ${ref('Color')} "Blue"`)
+  assert.equal(result.code, 'CUSTOM_DROPDOWN')
+  assert.match(defined(result.hint), /click.*click.*option/)
+  for (const cmd of ['peek .absent', 'peek [hidden]', 'peek_xy 9999 0 32 32']) {
+    const failure = await run(cmd)
+    assert.equal(failure.code, 'INVALID_PEEK_TARGET')
+    assert.match(defined(failure.hint), /peek for the full viewport.*peek_xy 0 0 320 240/)
+  }
+})
+
+test('stationary wheel suggests a reachable inner pane and leaves it untouched', async t => {
+  const { page, state, run } = await fixture(
+    t,
+    '<aside style="height:180px;width:240px;overflow:auto"><div style="height:900px"></div></aside>',
+  )
+  const live = new ScriptedLiveSession([['t1 scroll down 180'], ['done checked']])
+  await new StreamOperator(new Map([['test', state]]), live).run('inspect', { agentId: 'test', assertOwner() {} })
+  const command = defined(defined(live.observations[1]).text.match(/scroll_xy \d+ \d+ down 180/)?.[0])
+  assert.equal(await page.locator('aside').evaluate(el => el.scrollTop), 0)
+  assert.equal((await run(command)).effect, 'changed')
+  assert.equal(await page.locator('aside').evaluate(el => el.scrollTop), 180)
+})
+
+test('blocked clicks distinguish sticky navigation, loading masks and consent banners', async t => {
+  await Promise.all(
+    [
+      ['sticky_header', '<header style="position:fixed;top:0;width:100%;height:80px"></header>'],
+      ['loading_mask', '<section style="position:fixed;inset:0"><div role=progressbar></div></section>'],
+      ['banner_overlay', '<div class=cookie-consent style="position:fixed;inset:0"></div>'],
+      ['no_box', '', 'display:none'],
+      ['not_visible', '', 'visibility:hidden'],
+    ].map(async ([reason, html, style]) => {
+      const { run, ref, page } = await fixture(t, `<button>Covered</button>${html}`)
+      if (style) await page.locator('button').evaluate((el, style) => el.setAttribute('style', style), style)
+      const result = await run(`click ${ref('Covered')}`)
+      assert.equal(result.code, 'OCCLUDED_BY_OVERLAY')
+      assert.ok(result.hint?.startsWith(`${reason}:`), result.hint)
+    }),
+  )
 })
 
 test('dragTo pins both endpoints and releases both pins', async t => {
@@ -1247,6 +1315,7 @@ test('real modal intercepts clicks on a button and a hidden checkbox label', asy
     ['OCCLUDED_BY_OVERLAY', 'OCCLUDED_BY_OVERLAY'],
   )
   assert.match(defined(live.observations[2]).text, /\[VISUAL FALLBACK t1\]/)
+  assert.match(defined(live.observations[1]).text, /OCCLUDED_BY_OVERLAY: modal_dialog/)
   await assertRuledViewport(page, defined(live.observations[2]))
   assert.equal(await page.locator('[data-skydive-pin]').count(), 0)
   assert.equal(await page.locator('body').getAttribute('data-misclick'), null)

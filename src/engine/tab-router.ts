@@ -11,7 +11,7 @@ import type { SnapshotCache } from '../observation/snapshot-cache.ts'
 import type { ActionEffect, AxSnapshot, EpochEvent, SignedRef } from '../types.ts'
 import type { Command, TabCommand } from './dsl-parser.ts'
 import type { ObservationPipeline, RoundTiming } from './observation-pipeline.ts'
-import { center, pinLocator, runPageAction } from './page-actions.ts'
+import { center, obstructionHint, pinLocator, runPageAction } from './page-actions.ts'
 import { captureFrame, InvalidPeekTarget, imageHash, type Point } from './visual-peek.ts'
 
 export { measureLayout } from './page-actions.ts'
@@ -314,18 +314,40 @@ export class TabRouter {
     const started = performance.now()
     let effectCheckMs = 0
     const action = cmd.action
-    const fail = async (code: string): Promise<Result> => {
+    const pins: Locator[] = []
+    const fail = async (code: string, hint?: string): Promise<Result> => {
       this.drop(tabId)
       if (code === 'STALE_EPOCH') this.metrics.staleDrops++
+      const recover = code === 'STALE_EPOCH' || code === 'AMBIGUOUS_OR_MISSING'
+      const refs = recover && 'ref' in cmd && cmd.ref ? [cmd.ref, ...(cmd.action === 'drag' ? [cmd.to] : [])] : []
+      const contexts = refs.map(id => registry.context(id))
+      if (code === 'OCCLUDED_BY_OVERLAY') hint = await obstructionHint(pins[0])
+      if (refs.length) state.cache?.invalidate()
       const current = await observe(state, this.options, this.options.fast)
       assertOwner(tabId)
+      if (refs.length) {
+        const suggestions = refs.map((id, i) => {
+          const context = contexts[i]
+          if (!context || registry.get(id)) return ''
+          const matches = registry.candidates(id, context)
+          if (!matches.length) return ''
+          return `${id} ${matches.length === 1 ? 'candidate' : 'multiple candidates'}: ${matches.slice(0, 5).join(', ')}${matches.length > 5 ? ', …' : ''}.`
+        })
+        if (suggestions.some(Boolean))
+          hint = [
+            ...suggestions,
+            'Check the latest AX and prior effects before acting; do not repeat a possible mutation.',
+          ]
+            .filter(Boolean)
+            .join(' ')
+      }
       const prev = this.options.delivered
         ? this.options.delivered(tabId)
         : state.previous?.agentId === agentId
           ? state.previous.snapshot
           : undefined
       const diff = prev ? diffSnapshots(prev, current).text : current.text
-      return { tabId, action, epoch: current.epoch, effect: 'unknown', code, diff }
+      return { tabId, action, epoch: current.epoch, effect: 'unknown', code, diff, ...(hint && { hint }) }
     }
     if (cmd.epoch !== undefined && cmd.epoch !== before) return fail('STALE_EPOCH')
     if (cmd.action === 'close') {
@@ -357,7 +379,6 @@ export class TabRouter {
     let value: unknown
     const extra: Partial<Result> = {}
     const cleanups: (() => Promise<void>)[] = []
-    const pins: Locator[] = []
     const timeout = {
       timeout: 3000,
       signal: signal ? AbortSignal.any([signal, this.stopped.signal]) : this.stopped.signal,
@@ -548,7 +569,7 @@ export class TabRouter {
       return { tabId, action, epoch: watcher.epoch, effect, value, ...extra }
     } catch (error) {
       if (navigation.aborted && (history || action === 'goto')) return await fail('NAVIGATION_CANCELED')
-      if (error instanceof InvalidPeekTarget) return await fail('INVALID_PEEK_TARGET')
+      if (error instanceof InvalidPeekTarget) return await fail('INVALID_PEEK_TARGET', error.hint)
       if (error instanceof UncommittedNavigation) throw error
       if (pins.length && this.stopped.signal.aborted && !signal?.aborted) {
         // A handoff can interrupt Playwright after input has reached the browser.
@@ -558,6 +579,11 @@ export class TabRouter {
       }
       if (this.blocked.has(tabId) && before !== watcher.epoch) return await fail('STALE_EPOCH')
       if (ref && error instanceof Error) {
+        if (action === 'select' && /not a <select>/i.test(error.message))
+          return await fail(
+            'CUSTOM_DROPDOWN',
+            'select requires a native <select>. For a custom dropdown, click the control, inspect AX, then click the intended option.',
+          )
         if (inChild && !state.tab.frames?.get(ref.frameId)) return await fail('AMBIGUOUS_OR_MISSING')
         if (/intercepts pointer events|not visible/i.test(error.message)) {
           return await fail('OCCLUDED_BY_OVERLAY')
@@ -568,7 +594,7 @@ export class TabRouter {
           return await fail('ACTION_TIMEOUT')
         if (
           error.name === 'TimeoutError' ||
-          /strict mode violation|No node (?:found for given backend|with given) id|could not find node|not attached|detached|not a <select>/i.test(
+          /strict mode violation|No node (?:found for given backend|with given) id|could not find node|not attached|detached/i.test(
             error.message,
           )
         ) {

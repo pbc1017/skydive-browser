@@ -46,7 +46,11 @@ test('refs: equal backend IDs in separate frames stay independent through retire
     ['e3', 'e1'],
   )
   assert.equal(refs.get('e2'), undefined)
+  const context = defined(refs.context('e2'))
+  assert.deepEqual(refs.candidates('e2', context), [])
   assert.equal(refs.sign(child, 1).ref, 'e4')
+  assert.deepEqual(refs.candidates('e2', context), ['e4'])
+  assert.equal(refs.successor().context('e2'), undefined)
 })
 
 test('diff: additions, state changes, removals, navigation and empty delta', () => {
