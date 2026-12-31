@@ -317,7 +317,7 @@ interface ActionContext {
 
 type ActionOutcome =
   | { failure: 'OCCLUDED_BY_OVERLAY' | 'STALE_EPOCH' | 'INVALID_UPLOAD_PATH' | 'OUT_OF_BOUNDS' }
-  | { value: unknown; effect: ActionEffect; code?: string }
+  | { value: unknown; effect: ActionEffect; code?: string; hint?: string }
 
 async function clickPinned(target: Locator, { tab: { page, session }, timeout, valid }: ActionContext) {
   const [initial, { cssVisualViewport: view }] = await Promise.all([
@@ -485,8 +485,14 @@ export async function runPageAction(cmd: PageAction, context: ActionContext): Pr
         code = 'INVALID_EVAL_RESULT'
       }
       if (json !== undefined) {
-        if (Buffer.byteLength(json) > 16 * 1024) code = 'EVAL_RESULT_TOO_LARGE'
-        else value = JSON.parse(json)
+        if (Buffer.byteLength(json) > 16 * 1024)
+          return {
+            value: undefined,
+            effect,
+            code: 'EVAL_RESULT_TOO_LARGE',
+            hint: 'Return fewer fields or slice read-only results to 16 KiB. Do not repeat side effects.',
+          }
+        value = JSON.parse(json)
       }
       break
     }

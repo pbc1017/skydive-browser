@@ -1,5 +1,5 @@
 import type { FinishReason } from './dsl-parser.ts'
-import { DuplexSession, LiveError, providerError } from './live-session.ts'
+import { DuplexSession, fetchStream, LiveError, providerError } from './live-session.ts'
 import { sseFrames } from './sse.ts'
 
 export interface HttpOptions {
@@ -42,7 +42,7 @@ export abstract class HttpSession extends DuplexSession {
 
   protected post(url: string, headers: Record<string, string>, body: object, signal: AbortSignal) {
     signal.throwIfAborted()
-    return fetch(url, {
+    return fetchStream(url, {
       method: 'POST',
       redirect: 'error',
       signal,

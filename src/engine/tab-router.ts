@@ -91,6 +91,7 @@ export interface Result extends EventReport {
   epoch: number
   effect: ActionEffect
   code?: string
+  hint?: string
   ref?: string
   diff?: string
   value?: unknown
@@ -109,6 +110,7 @@ export function compactResults(results: Result[], ids: string[]) {
       value,
       diff,
       code,
+      hint,
       recovered,
       hasCanvasOrEmptyInteractive,
       imageCrop,
@@ -120,6 +122,7 @@ export function compactResults(results: Result[], ids: string[]) {
       epoch,
       effect,
       code,
+      hint,
       value,
       diff,
       recovered,
@@ -516,6 +519,7 @@ export class TabRouter {
           value = outcome.value
           effect = outcome.effect
           if (outcome.code) extra.code = outcome.code
+          if (outcome.hint) extra.hint = outcome.hint
           if (cmd.action === 'wait_url' && outcome.code) {
             signal?.throwIfAborted()
             this.drop(tabId)

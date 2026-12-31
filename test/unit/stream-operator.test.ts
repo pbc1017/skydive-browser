@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import type { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import sharp from 'sharp'
-import { ScriptedLiveSession } from '../../src/engine/live-session.ts'
+import { BeforeSendError, ScriptedLiveSession } from '../../src/engine/live-session.ts'
 import { StreamOperator } from '../../src/engine/stream-operator.ts'
 import { defined } from '../defined.ts'
 import { dynamicFixture } from './daemon-fixture.ts'
@@ -263,7 +263,7 @@ test('delivery: a failed push never promotes the delta; recovery starts from ful
   class Flaky extends ScriptedLiveSession {
     override async pushObservation(text: string) {
       attempts.push(text)
-      if (attempts.length === 2) throw new Error('lost transport')
+      if (attempts.length === 2) throw new BeforeSendError()
       await super.pushObservation(text)
     }
   }
@@ -279,7 +279,7 @@ test('delivery: failure after queueing reconnects once before sending a fresh fu
   class Disconnect extends ScriptedLiveSession {
     reconnects = 0
     override async generate() {
-      if (this.stats.prompts === 2) throw new Error('connection reset')
+      if (this.stats.prompts === 2) throw new BeforeSendError()
       await super.generate()
     }
     async reconnect() {
@@ -303,6 +303,35 @@ async function jpeg(background: string) {
       .toBuffer()
   ).toString('base64')
 }
+
+test('stale epoch recovery supplies current AX and a viewport image', async () => {
+  const tabs = engineTabs('A')
+  const { tab } = defined(tabs.get('A'))
+  const data = await jpeg('white')
+  const send = tab.session.send.bind(tab.session)
+  Object.assign(tab.page, { evaluate: async () => 1 })
+  Object.assign(tab.session, {
+    send(method: string) {
+      if (method === 'Page.getLayoutMetrics')
+        return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 500, clientHeight: 300 } }
+      if (method === 'Page.captureScreenshot') return { data }
+      return send(method as 'Page.enable')
+    },
+  })
+  const live = new ScriptedLiveSession([['t1@v99 click e1'], ['done verified']])
+  const result = await new StreamOperator(tabs, live).run('check', options)
+  assert.equal(result.metrics.commandsExecuted, 0)
+  assert.match(defined(live.observations[1]).text, /STALE_EPOCH[\s\S]*TAB t1 v1/)
+  assert.ok(live.observations[1]?.image)
+})
+
+test('oversized eval feedback tells the model how to limit read-only results', async t => {
+  const { post, parent, live } = await dynamicFixture(t, ['t1 eval fixture', 'done checked'])
+  await post('/tabs/parent/claim')
+  Object.assign(parent.page, { evaluate: async () => 'x'.repeat(20000) })
+  await post('/stream', { task: 'check' })
+  assert.match(defined(live.observations[1]).text, /EVAL_RESULT_TOO_LARGE: .*slice.*16 KiB/)
+})
 
 test('canvas: automatic crop on the first turn, identical peeks suppressed and changed JPEG delivered', async () => {
   const tabs = engineTabs('A')

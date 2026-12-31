@@ -316,7 +316,26 @@ test('REST: eval returns JSON, including strings and objects, within a 16 KiB se
   for (const value of values.slice(0, 3)) assert.deepEqual((await post('/dsl', input)).results[0].value, value)
   const result = (await post('/dsl', input)).results[0]
   assert.equal(result.code, 'EVAL_RESULT_TOO_LARGE')
+  assert.match(result.hint, /slice.*16 KiB/)
   assert.ok(!('value' in result))
+})
+
+test('stream mode errors identify conflicting fields and missing leases explain recovery', async t => {
+  const { request } = await dynamicFixture(t)
+  for (const input of [
+    { url: 'about:blank', tabIds: ['parent'] },
+    { profile: 'beta', waitUntil: 'load', closeOnDone: false },
+  ]) {
+    const response = await request('/stream', { task: 'check', ...input })
+    assert.equal(response.status, 400)
+    const { error } = await response.json()
+    for (const field of Object.keys(input)) assert.ok(error.includes(field))
+  }
+  const response = await request('/stream', { task: 'check', tabIds: ['parent'] })
+  assert.equal(response.status, 409)
+  const body = await response.json()
+  assert.equal(body.retryable, true)
+  assert.match(body.nextAction, /tab_claim/)
 })
 
 test('REST: requestId coalesces in-flight retries, replays results, and is scoped to agent and request', async t => {
@@ -561,6 +580,18 @@ test('MCP stdio: stream controls, isolated identity and lease returned on EOF', 
     assert.match(tools.find(tool => tool.name === 'tab_open')?.description ?? '', /waitUntil/)
     const names = tools.map(tool => tool.name)
     for (const name of ['stream_task', 'stream_steer', 'stream_abort', 'stream_status']) assert.ok(names.includes(name))
+    const stream = defined(tools.find(tool => tool.name === 'stream_task'))
+    assert.ok(Array.isArray(stream.inputSchema.oneOf))
+    for (const args of [
+      { tabIds: ['tab'], url: 'about:blank' },
+      { closeOnDone: false },
+      { profile: 'beta' },
+      { waitUntil: 'load' },
+    ]) {
+      const response = await client.callTool({ name: 'stream_task', arguments: { task: 'check', ...args } })
+      assert.equal(response.isError, true)
+      assert.match(JSON.stringify(response.content), /url/)
+    }
     const call = async (name: string, args: object) => {
       const response = await client.callTool({ name, arguments: { ...args } })
       assert.ok(!response.isError, JSON.stringify(response.content))

@@ -12,6 +12,7 @@ import { daemonUrl, localDaemon, request } from './client.ts'
 import { configuredProvider, providers } from './config/env.ts'
 import { consoleOptions, networkOptions } from './observation/diagnostics.ts'
 import { isMain } from './shared/entrypoint.ts'
+import { streamModes, streamTarget, validateStreamTarget } from './shared/stream-target.ts'
 import { navigationWaits, profilePattern } from './types.ts'
 
 export async function ensureDaemon() {
@@ -162,17 +163,19 @@ export async function startMcp() {
     ],
     [
       'stream_task',
-      'Stream DSL on leased tabs or supply url alone to open a temporary tab (default: domcontentloaded, close on completion).',
+      'Use tabIds (default: all leased tabs) or url, never both. Only url accepts profile, waitUntil and closeOnDone.',
       {
         ...batch,
         task: z.string().min(1),
-        url: z.string().optional(),
-        profile,
-        waitUntil: z.enum(navigationWaits).optional(),
-        closeOnDone: z.boolean().optional(),
+        ...streamTarget,
         provider: z.enum(providers).optional(),
         model: z.string().optional(),
-        maxTurns: z.int().min(1).max(20).optional().describe('Turn limit (default: 10).'),
+        maxTurns: z
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe('Default 10, plus one verification turn after actions (20 total maximum).'),
         async: z.boolean().optional(),
       },
       'stream',
@@ -186,7 +189,9 @@ export async function startMcp() {
   let closing = false
   for (const [name, description, schema, op] of tools) {
     if (op === 'cookies' && process.env.SKYDIVE_BROWSER_ENABLE_COOKIE_TOOL !== '1') continue
-    const inputSchema: Record<string, z.ZodType> = schema
+    const shape: Record<string, z.ZodType> = schema
+    const inputSchema =
+      op === 'stream' ? z.object(shape).superRefine(validateStreamTarget).meta(streamModes) : z.object(shape)
     server.registerTool(name, { description, inputSchema }, async (input, { signal }) => {
       const { tabId, runId, ...body } = input
       if (op === 'stream') body.provider ??= configuredProvider()

@@ -10,6 +10,7 @@ import { StreamOperator } from '../../src/engine/stream-operator.ts'
 import { defined } from '../defined.ts'
 import { serve } from '../frame-fixture.ts'
 import { responsesFixture } from '../responses-fixture.ts'
+import { dynamicFixture } from './daemon-fixture.ts'
 import { engineTabs, options } from './tab-fixture.ts'
 
 const fallback = (ws: ResponsesWsSession) =>
@@ -17,6 +18,25 @@ const fallback = (ws: ResponsesWsSession) =>
     ws,
     primary: { name: 'openai-responses', session: new OpenAIResponsesLiveSession({ apiKey: 'fixture' }) },
   })
+
+test('Responses WS: a rejected response preserves the safe code without resending the request', async t => {
+  const mock = await responsesFixture(t, (_, send, id) => {
+    send({
+      type: 'response.failed',
+      response: { id, error: { code: 'insufficient_quota', message: 'private-fixture' } },
+    })
+    return undefined
+  })
+  const { post, request } = await dynamicFixture(t, [], undefined, () => mock.ws)
+  await post('/tabs/parent/claim')
+  const response = await request('/stream', { task: 'check' })
+  assert.equal(response.status, 502)
+  const failure = await response.json()
+  assert.equal(failure.code, 'WS_RESPONSE_QUOTA')
+  assert.equal(failure.retryable, false)
+  assert.equal(mock.requests.length, 1)
+  assert.doesNotMatch(JSON.stringify(failure), /private-fixture/)
+})
 
 test('Responses WS: default sends rules with AX and chains only completed responses', async t => {
   const mock = await responsesFixture(t, (_req, send, id) => {
@@ -72,20 +92,20 @@ test('Responses WS: report length and resume from the last completed response', 
   await mock.ws.close()
 })
 
-test('Responses WS: three completed responses with invalid DSL exhaust the turn budget without reconnecting', async t => {
+test('Responses WS: invalid DSL after an action gets one verification turn without reconnecting', async t => {
   const mock = await responsesFixture(t, (_req, _send, id) =>
     id === 'r3' ? 't1 check_layout\nt1 invalid' : 't1 invalid',
   )
   const run = await new StreamOperator(engineTabs('A'), fallback(mock.ws)).run('measure', { ...options, maxTurns: 3 })
   assert.equal(run.status, 'max_turns')
   assert.equal(run.finishReason, 'failed')
-  assert.equal(run.metrics.invalidDslTurns, 3)
+  assert.equal(run.metrics.invalidDslTurns, 4)
   assert.equal(run.metrics.commandsExecuted, 1)
   assert.equal(mock.ws.stats.interruptions, 0)
   assert.equal(mock.connections, 1)
   assert.deepEqual(
     mock.requests.map(r => r.previous_response_id),
-    [undefined, 'r1', 'r2'],
+    [undefined, 'r1', 'r2', 'r3'],
   )
 })
 
