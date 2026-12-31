@@ -282,7 +282,9 @@ Request `peek` for a viewport, ref or selector, or `peek_xy x y width height` fo
 
 Refs pin specific nodes, including controls in nested and cross-origin frames. Playwright waits for actionability and can use a visible label for a hidden checkbox or radio. The default AX budget is 150 nodes; clipping a ref does not retire it.
 
-- On `STALE_EPOCH`, `AMBIGUOUS_OR_MISSING` or `OCCLUDED_BY_OVERLAY`, inspect the latest state and replan dropped actions. Use `tab_console`, `tab_network` and `tab_check_layout` for diagnostics.
+- On `STALE_EPOCH` or `AMBIGUOUS_OR_MISSING`, inspect the latest AX and check whether the action already took effect. Replacement refs match frame, role, name and landmark. Even a single candidate needs verification; the router never replays the action.
+- `CUSTOM_DROPDOWN` suggests clicking the control and inspecting its options. `OCCLUDED_BY_OVERLAY` includes a best-effort diagnosis and recovery hint. Never accept consent on the user's behalf without authorization.
+- A stationary scroll may suggest `scroll_xy` coordinates for inner panes. For `INVALID_PEEK_TARGET`, use `peek` for the viewport or the suggested `peek_xy` crop. Use `tab_console`, `tab_network` and `tab_check_layout` for diagnostics.
 - The broker retries reads after a disconnect and avoids replaying uncertain mutations. Verify writes before retrying. Reuse a `run_dsl` `requestId` only for an identical request.
 - **Commands execute immediately.** Confirm irreversible actions with the user before dispatch. Legacy `allowDestructive` and `approvalTokens` fields are ignored. `eval` executes page code; `upload` can send local files and requires an absolute path to a regular file outside protected locations.
 - Never read password fields or credentials. AX redaction does not cover arbitrary scripts or images. Streaming shares observations, input values and captures with the provider. Limit it to authorized tabs.

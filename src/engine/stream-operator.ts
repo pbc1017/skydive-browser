@@ -75,6 +75,7 @@ function actionFeedback(result: Result, tab: string, includeEffects: boolean) {
   const { action, code, ref, value, effect } = result
   const label = `${tab} ${action}${ref ? ` ${ref}` : ''}`
   if (code) return `${label} -> ${code}${result.hint ? `: ${result.hint}` : ''}`
+  if (result.hint && value === undefined) return `${label} -> ${effect}: ${result.hint}`
   if (action === 'dialog') return `${label} -> armed`
   if (action === 'wait_url') return `${label} -> matched`
   // The download event already reports the file, even if it arrived on click.
@@ -86,7 +87,7 @@ function actionFeedback(result: Result, tab: string, includeEffects: boolean) {
     action === 'snapshot' && typeof value === 'string'
       ? value.replace(`TAB ${result.tabId} `, `TAB ${tab} `)
       : (JSON.stringify(value) ?? 'undefined')
-  return `${label} -> ${text.length > 4000 ? `${text.slice(0, 4000).toWellFormed()}… [truncated]` : text}`
+  return `${label} -> ${text.length > 4000 ? `${text.slice(0, 4000).toWellFormed()}… [truncated]` : text}${result.hint ? `; ${result.hint}` : ''}`
 }
 
 class LoopGuard {
