@@ -6,7 +6,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import type { BrowserAdapter, TabPage } from '../src/broker/cdp.ts'
 import { LockManager } from '../src/broker/lock-manager.ts'
 import { createDaemon } from '../src/daemon.ts'
-import { AutoSession, ScriptedLiveSession } from '../src/engine/providers.ts'
+import { AutoSession, fetchStream, LiveError, ScriptedLiveSession } from '../src/engine/providers.ts'
 import { StreamOperator } from '../src/engine/stream-operator.ts'
 import { EpochWatcher } from '../src/guard/epoch-watcher.ts'
 import { RefRegistry } from '../src/observation/ref-registry.ts'
@@ -322,16 +322,192 @@ test('an incomplete eval never runs a prefix or consumes a following command', a
   assert.equal(result.summary, 'verified')
 })
 
-test('operator and HTTP default to ten turns; explicit budgets remain bounded', async t => {
+test('ten action turns allow one final verification; explicit budgets remain bounded', async t => {
   const live = () => new ScriptedLiveSession([...Array.from({ length: 10 }, () => ['t1 check_layout']), ['done late']])
   const result = await new StreamOperator(fixture().tabs, live()).run('verify', options)
-  assert.equal(result.status, 'max_turns')
-  assert.equal(result.metrics.turns, 10)
+  assert.equal(result.status, 'done')
+  assert.equal(result.metrics.turns, 11)
   const b = await broker(t, live)
   assert.equal((await b.post('/tabs/target/claim')).status, 200)
   const stream = (maxTurns?: number) => b.post('/stream', { task: 'verify', maxTurns })
-  assert.equal((await (await stream()).json()).metrics.turns, 10)
-  assert.equal((await (await stream(1)).json()).metrics.turns, 1)
+  assert.equal((await (await stream()).json()).metrics.turns, 11)
+  const limited = await (await stream(1)).json()
+  assert.equal(limited.metrics.turns, 2)
+  assert.equal(limited.metrics.commandsExecuted, 1)
+  assert.equal(limited.status, 'max_turns')
+  assert.match(limited.nextAction, /stream_task/)
   assert.equal((await (await stream(20)).json()).status, 'done')
   for (const limit of [0, 21]) assert.equal((await stream(limit)).status, 400)
+})
+
+test('verification cannot dispatch a mutation or accept a summary predicated on it', async () => {
+  const { tabs, pressed } = fixture()
+  const live = new ScriptedLiveSession([['t1 press Tab'], ['t1 press Enter\ndone submitted'], ['done late']])
+  const result = await new StreamOperator(tabs, live).run('navigate', { ...options, maxTurns: 1 })
+  assert.deepEqual(pressed, ['Tab'])
+  assert.equal(result.status, 'max_turns')
+  assert.equal(result.metrics.turns, 2)
+  assert.match(defined(live.observations[1]).text, /Verification only/)
+  const capped = new ScriptedLiveSession([...Array(20).fill(['t1 check_layout']), ['done late']])
+  assert.equal((await new StreamOperator(tabs, capped).run('measure', { ...options, maxTurns: 20 })).metrics.turns, 20)
+})
+
+test('a changed URL breaks the empty-turn streak; unchanged observations still stop', async () => {
+  const { tabs, tab } = fixture()
+  let url = 'https://example.org/start'
+  const send = tab.session.send.bind(tab.session)
+  Object.assign(tab.session, {
+    send: async (method: string) =>
+      method === 'Accessibility.getFullAXTree'
+        ? {
+            nodes: [
+              { nodeId: 'root', role: { value: 'RootWebArea' }, properties: [{ name: 'url', value: { value: url } }] },
+            ],
+          }
+        : send(method as 'Page.enable'),
+  })
+  class Changing extends ScriptedLiveSession {
+    override async generate() {
+      if (this.stats.prompts === 2) url = 'https://example.org/next'
+      await super.generate()
+    }
+  }
+  const result = await new StreamOperator(tabs, new Changing([[], [], [], ['done changed']])).run('wait', options)
+  assert.equal(result.summary, 'changed')
+  const stuck = await new StreamOperator(tabs, new Changing([])).run('wait', options)
+  assert.equal(stuck.status, 'stuck')
+  assert.equal(stuck.metrics.turns, 3)
+  assert.equal(stuck.retryable, true)
+})
+
+test('active stream renews through two lease deadlines and stops on completion or abort', async t => {
+  for (const abort of [false, true]) {
+    await t.test(abort ? 'abort' : 'complete', async t => {
+      const started = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<void>()
+      class Held extends ScriptedLiveSession {
+        override async generate() {
+          started.resolve()
+          await finish.promise
+          await super.generate()
+        }
+      }
+      const b = await broker(t, () => new Held([['done ok']]))
+      await b.post('/tabs/target/claim', { ttlMs: 20_000 })
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const { runId } = await (await b.post('/stream', { task: 'check', async: true })).json()
+      await started.promise
+      for (let i = 0; i < 4; i++) {
+        b.advance(10_000)
+        t.mock.timers.tick(10_000)
+        assert.equal(b.locks.assertOwner('target', 'test').expiresAt, (i + 3) * 10_000)
+      }
+      if (abort) await b.post(`/stream/${runId}/abort`)
+      finish.resolve()
+      const signal = AbortSignal.timeout(3000)
+      let state: { status: string }
+      do {
+        state = await (await fetch(`${b.base}/stream/${runId}?agentId=test`, { signal })).json()
+      } while (state.status === 'running')
+      assert.equal(state.status, abort ? 'aborted' : 'done')
+      b.advance(10_000)
+      t.mock.timers.tick(10_000)
+      assert.equal(b.locks.assertOwner('target', 'test').expiresAt, 60_000)
+      t.mock.timers.reset()
+    })
+  }
+})
+
+test('a heartbeat never renews a replacement lease', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100 })
+  const locks = new LockManager()
+  const owner = new AbortController()
+  locks.claim('tab', 'first', 1000)
+  locks.keepAlive('tab', 'first', owner.signal)
+  locks.release('tab', 'first')
+  const next = locks.claim('tab', 'second', 1000)
+  t.mock.timers.tick(500)
+  assert.equal(locks.assertOwner('tab', 'second'), next)
+  owner.abort()
+})
+
+test('only transient setup failures retry once; credentials and ambiguous response failures stop', async () => {
+  for (const code of ['authentication', 'connection', 'timeout'] as const) {
+    const live = new ScriptedLiveSession([['done verified']])
+    let attempts = 0
+    live.connect = async () => {
+      if (++attempts === 1) throw new LiveError(code)
+    }
+    const run = new StreamOperator(fixture().tabs, live).run('check', options)
+    if (code === 'authentication') await assert.rejects(run, /authentication/)
+    else assert.equal((await run).summary, 'verified')
+    assert.equal(attempts, code === 'authentication' ? 1 : 2)
+  }
+  class Broken extends ScriptedLiveSession {
+    override async generate() {
+      throw new LiveError('connection')
+    }
+  }
+  const broken = new Broken([])
+  await assert.rejects(new StreamOperator(fixture().tabs, broken).run('check', options), /connection/)
+  assert.equal(broken.stats.prompts, 1)
+})
+
+test('HTTP retries a refused connection once, never an ambiguous socket reset', async t => {
+  for (const code of ['ECONNREFUSED', 'ECONNRESET']) {
+    const request = t.mock.method(globalThis, 'fetch', async () => {
+      throw new TypeError('fetch failed', { cause: { code } })
+    })
+    await assert.rejects(fetchStream('https://example.org', { method: 'POST' }))
+    assert.equal(request.mock.callCount(), code === 'ECONNREFUSED' ? 2 : 1)
+    request.mock.restore()
+  }
+})
+
+test('CDP disconnect mid-dispatch reports uncertainty without repeating the action', async t => {
+  const b = await broker(t, () => new ScriptedLiveSession([['t1 press Enter']]))
+  await b.post('/tabs/target/claim')
+  const press = t.mock.method(b.page.keyboard, 'press', async () => {
+    b.disconnect()
+    throw new Error('session closed')
+  })
+  const response = await b.post('/stream', { task: 'submit' })
+  assert.equal(response.status, 502)
+  const state = await response.json()
+  assert.equal(state.code, 'CDP_DISCONNECTED')
+  assert.equal(state.transport, 'cdp')
+  assert.equal(state.retryable, false)
+  assert.equal(press.mock.callCount(), 1)
+})
+
+test('sync and async stream failures preserve safe progress and never replay a mutation', async t => {
+  class Broken extends ScriptedLiveSession {
+    override async generate() {
+      if (this.stats.prompts > 1) throw new Error('private-fixture-value')
+      await super.generate()
+    }
+  }
+  const b = await broker(t, () => new Broken([['t1 press Enter']]))
+  await b.post('/tabs/target/claim')
+  const press = t.mock.method(b.page.keyboard, 'press')
+  for (const async of [false, true]) {
+    const res = await b.post('/stream', { task: 'submit', async })
+    assert.equal(res.status, async ? 200 : 502)
+    let state = await res.json()
+    if (async) {
+      const signal = AbortSignal.timeout(3000)
+      do {
+        state = await (await fetch(`${b.base}/stream/${state.runId}?agentId=test`, { signal })).json()
+      } while (state.status === 'running' || state.status === 'queued')
+    }
+    assert.equal(state.status, 'failed')
+    assert.ok(state.runId)
+    assert.equal(state.code, 'SSE_RESPONSE_FAILED')
+    assert.equal(state.commandsExecuted, 1)
+    assert.equal(state.lastObservation.tab, 't1')
+    assert.equal(state.retryable, false)
+    assert.equal(state.fallbackReason, null)
+    assert.doesNotMatch(JSON.stringify(state), /private-fixture-value/)
+  }
+  assert.equal(press.mock.callCount(), 2)
 })

@@ -9,7 +9,7 @@ import { runInNewContext } from 'node:vm'
 import sharp from 'sharp'
 import type { TabPage } from '../src/broker/cdp.ts'
 import { LineParser, parseLine } from '../src/engine/dsl-parser.ts'
-import { ScriptedLiveSession } from '../src/engine/live-session.ts'
+import { BeforeSendError, ScriptedLiveSession } from '../src/engine/live-session.ts'
 import { StreamOperator } from '../src/engine/stream-operator.ts'
 import { compactResults, type Observation, observe, type RouterOptions, TabRouter } from '../src/engine/tab-router.ts'
 import { EpochWatcher } from '../src/guard/epoch-watcher.ts'
@@ -623,7 +623,7 @@ test('reconnect blocks replay of focused typing and coordinate actions, but allo
   })
   class Disconnect extends ScriptedLiveSession {
     override async generate() {
-      if (this.stats.prompts === 2) throw new Error('connection reset')
+      if (this.stats.prompts === 2) throw new BeforeSendError()
       await super.generate()
     }
     async reconnect() {

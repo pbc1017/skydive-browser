@@ -18,6 +18,7 @@ export class LeaseRequiredError extends Error {}
 
 export class LockManager extends EventEmitter<{ released: [tabId: string, reason: 'expired' | 'released'] }> {
   private readonly leases = new Map<string, TabLease>()
+  private readonly durations = new WeakMap<TabLease, number>()
   private readonly now: () => number
   private timer?: NodeJS.Timeout
 
@@ -67,6 +68,7 @@ export class LockManager extends EventEmitter<{ released: [tabId: string, reason
     }
     const lease = Object.freeze({ tabId, agentId, expiresAt })
     this.leases.set(tabId, lease)
+    this.durations.set(lease, ttlMs)
     this.schedule()
     return lease
   }
@@ -89,6 +91,25 @@ export class LockManager extends EventEmitter<{ released: [tabId: string, reason
   renew(tabId: string, agentId: string, ttlMs: number) {
     this.assertOwner(tabId, agentId)
     return this.claim(tabId, agentId, ttlMs)
+  }
+
+  // Pin the exact lease generation. A release followed by a fresh claim,
+  // even by the same agent, must not inherit this stream's heartbeat.
+  keepAlive(tabId: string, agentId: string, signal: AbortSignal) {
+    if (signal.aborted) return
+    let lease = this.assertOwner(tabId, agentId)
+    const ttl = this.durations.get(lease) ?? 60_000
+    const schedule = () =>
+      setTimeout(
+        () => {
+          if (signal.aborted || this.leases.get(tabId) !== lease || lease.expiresAt <= this.now()) return
+          lease = this.renew(tabId, agentId, ttl)
+          timer = schedule()
+        },
+        Math.max(1, Math.floor((lease.expiresAt - this.now()) / 2)),
+      ).unref()
+    let timer = schedule()
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
   }
 
   release(tabId: string, agentId: string) {

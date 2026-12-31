@@ -8,6 +8,7 @@ import { AnthropicLiveSession } from './anthropic-session.ts'
 import { type FinishReason, finishReason, type StreamChunk } from './dsl-parser.ts'
 import {
   DEFAULT_RESPONSES_MODEL,
+  fetchStream,
   GeminiLiveSession,
   LiveError,
   type LiveSession,
@@ -16,6 +17,8 @@ import {
   OpenAIResponsesLiveSession,
   OpenCodeServeLiveSession,
   openCodeModel,
+  providerError,
+  SocketSession,
 } from './live-session.ts'
 import { compatibleConfig, OpenAICompatibleLiveSession } from './openai-compatible-session.ts'
 import type { OpenCodeServer } from './opencode-server.ts'
@@ -169,6 +172,29 @@ export function liveProvider(
 
 export class ProviderInterrupted extends Error {}
 
+export function transportOf(provider: LiveSession | StreamingProvider): string {
+  if (provider instanceof AutoSession) return provider.transport
+  if (provider instanceof SocketSession) return 'ws'
+  if (provider instanceof OpenCodeServeLiveSession) return 'opencode'
+  return 'sse'
+}
+
+export async function connectBeforeSend(live: LiveSession, signal: AbortSignal) {
+  try {
+    await live.connect()
+  } catch (error) {
+    if (
+      signal.aborted ||
+      live instanceof AutoSession ||
+      !(error instanceof LiveError) ||
+      (error.code !== 'connection' && error.code !== 'timeout')
+    )
+      throw error
+    if (live.reconnect) await live.reconnect(error)
+    else await live.connect()
+  }
+}
+
 interface Tiers {
   ws?: ResponsesWsSession
   primary?: { name: NonNullable<ReturnType<typeof autoProvider>>; session: LiveSession }
@@ -182,6 +208,9 @@ export class AutoSession implements LiveSession {
   private readonly tiers: Tiers
   private closed = false
   fallbackReason?: string
+  get transport(): string {
+    return transportOf(this.active)
+  }
   get providerUsed() {
     return this.active === this.tiers.opencode ? 'opencode' : (this.tiers.primary?.name ?? 'openai-responses')
   }
@@ -233,7 +262,7 @@ export class AutoSession implements LiveSession {
         // A failed fresh handshake takes the same SSE path as a lost connection.
       }
     }
-    const reason = error instanceof LiveError && (!socket || error.code === 'timeout') ? error.code : 'connection'
+    const reason = error instanceof LiveError ? error.code : 'connection'
     if (!['authentication', 'quota', 'connection', 'timeout'].includes(reason)) throw error
     const next = socket ? this.tiers.primary?.session : this.tiers.opencode
     if (this.closed || !next || this.active === next) throw error
@@ -317,13 +346,14 @@ export class ScriptedStreamProvider implements StreamingProvider {
 }
 
 async function* sse(url: string, headers: Record<string, string>, body: object, signal?: AbortSignal) {
-  const response = await fetch(url, {
+  const response = await fetchStream(url, {
     method: 'POST',
     signal,
     headers: { ...headers, 'content-type': 'application/json', accept: 'text/event-stream' },
     body: JSON.stringify(body),
   })
-  if (!response.ok || !response.body) throw new Error(`Provider HTTP ${response.status}`)
+  if (!response.ok || !response.body)
+    throw providerError(response.status, response.status >= 500 ? 'connection' : 'response_failed')
   const input = Readable.from(response.body)
   const lines = createInterface({ input, crlfDelay: Infinity })
   let data: string[] = []
@@ -341,16 +371,16 @@ async function* sse(url: string, headers: Record<string, string>, body: object, 
       data = []
       if (eventId) {
         const previous = events.get(eventId)
-        if (previous !== undefined && previous !== payload) throw new Error('Conflicting SSE event')
+        if (previous !== undefined && previous !== payload) throw new LiveError('response_failed')
         if (previous !== undefined) continue
         events.set(eventId, payload)
       }
       if (payload === '[DONE]') return
       const event = JSON.parse(payload)
-      if (event.error) throw new Error('Provider stream error')
+      if (event.error) throw providerError(event.error.code ?? event.error.status, 'response_failed')
       yield event
     }
-    if (data.length) throw new Error('Truncated SSE event')
+    if (data.length) throw new LiveError('connection')
   } finally {
     lines.close()
     input.destroy()

@@ -2,6 +2,7 @@ import { systemInstruction } from './dsl-instructions.ts'
 import {
   DEFAULT_RESPONSES_MODEL,
   LiveError,
+  providerError,
   rejectTier,
   responsesInput,
   responsesTokenLimit,
@@ -178,7 +179,8 @@ export class ResponsesWsSession extends SocketSession<Event> {
       this.current = this.steerFrom = undefined
       return this.finish('length')
     }
-    if (type === 'response.failed' || type === 'response.incomplete') throw new LiveError('response_failed')
+    if (type === 'response.failed' || type === 'response.incomplete')
+      throw providerError(response?.error?.code ?? response?.error?.status, 'response_failed')
     if (!this.current) return
     if (type === 'response.output_text.delta' && !this.warming && typeof delta === 'string' && delta) {
       this.retryInput = undefined

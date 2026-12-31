@@ -232,7 +232,11 @@ t2@v1 snapshot Downloads
 
 Use `stream_task` when each observation determines what to do next. Supply `task`, a stopping condition and either `tabIds` or `url`. Omitting both selects all your leased tabs. With `async: true`, pass the returned `runId` to `stream_status`, `stream_steer` or `stream_abort`. Aborting cannot undo dispatched actions. The model verifies the result before sending `done <summary>` in a separate turn.
 
-With `url`, `stream_task` and `POST /stream` open one isolated background tab. Optional `profile` and `waitUntil` (`commit`, `domcontentloaded` by default, or `load`) control navigation. The final result includes `tabId`. The tab closes automatically unless you set `closeOnDone: false` and the task succeeds. CLI example: `skydive-browser stream --url https://example.org --profile default --wait-until domcontentloaded --no-close-on-done 'Report the heading'`.
+With `url`, `stream_task` and `POST /stream` open one isolated background tab. Omit `tabIds` in this mode. Only this mode accepts `profile`, `waitUntil` (`commit`, `domcontentloaded` by default, or `load`) and `closeOnDone`. The final result includes `tabId`. The tab closes automatically unless you set `closeOnDone: false` and the task succeeds. CLI example: `skydive-browser stream --url https://example.org --profile default --wait-until domcontentloaded --no-close-on-done 'Report the heading'`.
+
+Active streams renew their tab leases until completion or cancellation. `maxTurns` defaults to 10. If the final turn executed a command, the model gets one extra turn to inspect the result and report `done`, up to 20 turns total. Browser commands are disabled in that extra turn. A changed document, URL, AX view or screenshot can break a streak of empty turns.
+
+For `stuck`, `max_turns` or a lease conflict, follow `nextAction` and check prior effects before resuming with the remaining steps. Stream failures include `runId`, `stage`, `transport`, `code`, `commandsExecuted`, `lastObservation` (tab alias, epoch and node count), `fallbackReason` and `retryable`. A zero count cannot rule out an interrupted dispatch. Check the tab before repeating a change.
 
 `goto` waits for DOMContentLoaded and a brief pause in DOM changes. Use `wait` for specific late content or `wait_url` for redirects.
 

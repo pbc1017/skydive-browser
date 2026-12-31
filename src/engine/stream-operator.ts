@@ -15,9 +15,15 @@ import {
   StreamGuard,
   type TabCommand,
 } from './dsl-parser.ts'
-import type { LiveSession } from './live-session.ts'
+import { BeforeSendError, type LiveSession } from './live-session.ts'
 import { ObservationPipeline, type RoundTiming, roundTiming } from './observation-pipeline.ts'
-import { AutoSession, ProviderInterrupted, type StreamingProvider } from './providers.ts'
+import {
+  AutoSession,
+  connectBeforeSend,
+  ProviderInterrupted,
+  type StreamingProvider,
+  transportOf,
+} from './providers.ts'
 import { type Observation, observe, type Result, type RouterOptions, TabRouter } from './tab-router.ts'
 import { captureFrame, hasVisualPanel, imageHash } from './visual-peek.ts'
 
@@ -45,6 +51,12 @@ function isPeek(action: Command['action']) {
   return action === 'peek' || action === 'peek_xy'
 }
 
+// Epoch-only changes alter the AX header without changing visible controls.
+function axBody(text: string) {
+  const newline = text.indexOf('\n')
+  return newline < 0 ? '' : text.slice(newline + 1)
+}
+
 function eventFeedback(report: EventReport, tab: string) {
   return [
     ...(report.dialogs ?? []).map(
@@ -62,7 +74,7 @@ function eventFeedback(report: EventReport, tab: string) {
 function actionFeedback(result: Result, tab: string, includeEffects: boolean) {
   const { action, code, ref, value, effect } = result
   const label = `${tab} ${action}${ref ? ` ${ref}` : ''}`
-  if (code) return `${label} -> ${code}`
+  if (code) return `${label} -> ${code}${result.hint ? `: ${result.hint}` : ''}`
   if (action === 'dialog') return `${label} -> armed`
   if (action === 'wait_url') return `${label} -> matched`
   // The download event already reports the file, even if it arrived on click.
@@ -137,6 +149,21 @@ export class StreamOperator {
   private interrupt?: () => void
   private lifetime = new AbortController()
   private loops = new LoopGuard()
+  private stage = 'connect'
+  private commandsExecuted = 0
+  private dispatched = false
+  private lastObservation?: { tab: string; epoch: number; nodes: number }
+
+  diagnostics() {
+    return {
+      stage: this.stage,
+      transport: transportOf(this.provider),
+      commandsExecuted: this.commandsExecuted,
+      dispatched: this.dispatched,
+      lastObservation: this.lastObservation ?? null,
+      fallbackReason: this.provider instanceof AutoSession ? (this.provider.fallbackReason ?? null) : null,
+    }
+  }
   constructor(tabs: Map<string, Observation>, provider: StreamingProvider | LiveSession) {
     this.tabs = tabs
     this.provider = provider
@@ -157,6 +184,10 @@ export class StreamOperator {
   }
 
   async run(task: string, opts: RunOptions, direct = false) {
+    this.stage = 'connect'
+    this.commandsExecuted = 0
+    this.dispatched = false
+    this.lastObservation = undefined
     this.loops = new LoopGuard()
     const start = performance.now()
     const live = 'connect' in this.provider ? this.provider : undefined
@@ -223,7 +254,7 @@ export class StreamOperator {
     try {
       signal.throwIfAborted()
       if (live?.prepare) live.prepare()
-      else await live?.connect()
+      else if (live) await connectBeforeSend(live, signal)
       signal.throwIfAborted()
       await Promise.all([...this.tabs.values()].map(listen))
       const result = await this.execute(
@@ -319,7 +350,7 @@ export class StreamOperator {
     let crop: Crop | undefined
     let initialized = false
     let goal = task
-    let retrying = false
+    let deliveryRetries = 0
     // Snapshot the whole history at each handoff. An empty or read-only
     // turn must not erase replay protection for earlier mutations.
     // Only open needs its original result to identify the new tab.
@@ -331,7 +362,14 @@ export class StreamOperator {
       initialized = false
       resuming = true
     }
-    for (let turn = 0; turn < (direct ? 1 : (opts.maxTurns ?? 10)); turn++) {
+    const budget = direct ? 1 : Math.min(20, opts.maxTurns ?? 10)
+    let limit = budget
+    const failedCommands = new Set<string>()
+    for (let turn = 0; turn < limit && metrics.turns < 20; turn++) {
+      const verifying = turn >= budget
+      const priorFinish: FinishReason = finishReason
+      this.stage = 'observe'
+      let progressed = false
       opts.signal?.throwIfAborted()
       metrics.turns++
       const roundStart = performance.now()
@@ -427,7 +465,7 @@ export class StreamOperator {
       const confirmDelivery = () => {
         if (confirmed || direct) return
         confirmed = true
-        retrying = false
+        deliveryRetries = 0
         initialized = true
         goal = steering.at(-1) ?? goal
         metrics.steers += steering.length
@@ -463,8 +501,10 @@ export class StreamOperator {
               opts.assertOwner(id)
               const previous = viewState.latest
               const first = !previous || previous.documentId !== current.documentId || previous.url !== current.url
+              if (previous && (first || axBody(previous.text) !== axBody(current.text))) progressed = true
               if (previous && (first || previous.epoch !== current.epoch)) loops.clearStalls(id)
               const text = viewState.stage(current)
+              this.lastObservation = { tab: alias(id), epoch: current.epoch, nodes: current.nodes.length }
               const page = JSON.stringify([current.documentId, current.url])
               const stalled = loops.stalled(id)
               const namedFrameTarget = current.nodes.some(
@@ -500,6 +540,7 @@ export class StreamOperator {
                   if (visual) stagedPages.set(id, page)
                   if (stalled) stagedFallbacks.add(id)
                   const hash = imageHash(frame.image)
+                  if (sentImages.has(id) && sentImages.get(id) !== hash) progressed = true
                   peekHashes.set(id, hash)
                   images.push({ tabId: id, epoch: current.epoch, ...frame, hash })
                 }
@@ -549,7 +590,11 @@ export class StreamOperator {
                 .join('\n')
             }),
           )
-          if (live?.prepare) await live.connect()
+          if (live?.prepare) {
+            this.stage = 'connect'
+            if (turn === 0 && !deliveryRetries) await connectBeforeSend(live, signal)
+            else await live.connect()
+          }
           for (const [id, { watcher }] of watched) {
             watcher.on('epoch', watch)
             if (watcher.epoch !== views.get(id)?.latest?.epoch) replan(id)
@@ -565,11 +610,15 @@ export class StreamOperator {
             ...(!live ? steering.map(s => `[STEER] ${s}`) : []),
             resuming ? 'Continue from the current state. Do not repeat completed actions.' : '',
             steering.length ? '' : feedback,
+            verifying
+              ? 'Verification only: inspect the observations and reply done <summary> if verified. No actions.'
+              : '',
             ...observations,
           ]
             .filter(Boolean)
             .join('\n')
           if (!signal.aborted && live) {
+            this.stage = 'send'
             sending = true
             if (separateInitial) {
               await live.pushObservation(initial)
@@ -620,8 +669,12 @@ export class StreamOperator {
             if (executed.has(key)) continue
             executed.add(key)
             if (line.action === 'done') done = safeText(line.summary)
-            else {
+            else if (verifying) {
+              loops.warning = 'Verification only'
+              break
+            } else {
               opts.validate?.(line)
+              this.dispatched = true
               if (line.action === 'open') {
                 if (parser instanceof ModelLines) parser.binding = undefined
                 // Opens bypass TabRouter.blockedCommand. Stop the batch too:
@@ -649,6 +702,7 @@ export class StreamOperator {
         }
         let received = 0
         try {
+          this.stage = 'response'
           const requested = performance.now()
           let lastId = ''
           const stream =
@@ -707,17 +761,22 @@ export class StreamOperator {
           parser.discardPending()
           metrics.streamEndMs = performance.now() - start
           const drainStart = performance.now()
+          const phase = this.stage
+          this.stage = 'action'
           batch = await router.drain()
           timing.drainWaitMs = performance.now() - drainStart
           if (blockedOpen) batch.push(blockedOpen)
           await flush()
+          this.stage = phase
         }
       } catch (error) {
         resetDelivery()
         // Only retry observation delivery, never replay dispatched commands.
         if (!live || !sending || confirmed || signal.aborted || guard.hasGap) throw error
-        if (retrying && !(live instanceof AutoSession && live.canFallback)) throw error
-        retrying = true
+        const handoff = live instanceof AutoSession && live.canFallback
+        if (handoff ? deliveryRetries >= 2 : deliveryRetries || !(error instanceof BeforeSendError)) throw error
+        deliveryRetries++
+        this.stage = 'connect'
         resume()
         this.pending.unshift(...steering)
         if (live.reconnect) await live.reconnect(error instanceof ProviderInterrupted ? error.cause : error)
@@ -729,6 +788,7 @@ export class StreamOperator {
         metrics.turns--
         continue
       } finally {
+        this.commandsExecuted += router.metrics.commandsExecuted
         timing.roundMs = performance.now() - roundStart
         this.interrupt = undefined
         for (const [, state] of watched) state.watcher.off('epoch', watch)
@@ -753,13 +813,26 @@ export class StreamOperator {
       // Preserve completed actions and replan from a full snapshot, never replay a partial turn.
       if (interrupted && live?.reconnect) {
         resetDelivery()
+        this.stage = 'connect'
         await live.reconnect(interrupted.cause)
         loops.emptyTurns = 0
         resume()
-        turn--
+        if (!batch.length && !verifying) turn--
       }
       const failed = batch.some(r => r.code)
-      if (batch.some(r => r.code === 'INVALID_PEEK_TARGET')) resetViews()
+      let repeatedFailure = false
+      for (const r of batch) {
+        if (r.code && r.code !== 'DROPPED') {
+          const key = JSON.stringify([r.tabId, r.action, r.ref, r.code])
+          if (failedCommands.has(key)) repeatedFailure = true
+          failedCommands.add(key)
+        }
+        if (r.code === 'INVALID_PEEK_TARGET' || r.code === 'STALE_EPOCH') {
+          views.get(r.tabId)?.reset()
+          verifyPixels.add(r.tabId)
+        }
+      }
+      if (!direct && turn === budget - 1 && router.metrics.commandsExecuted && budget < 20) limit = budget + 1
       if (invalidDsl)
         loops.warning ||= batch.length
           ? 'Invalid DSL. Return only executable command lines using the latest refs, or done summary if verified.'
@@ -781,7 +854,9 @@ export class StreamOperator {
         continue
       }
       if (live) loops.trackInteractions(batch)
-      loops.emptyTurns = interrupted || router.metrics.commandsExecuted ? 0 : loops.emptyTurns + 1
+      if (verifying) finishReason = priorFinish
+      loops.emptyTurns =
+        interrupted || router.metrics.commandsExecuted || (progressed && !repeatedFailure) ? 0 : loops.emptyTurns + 1
       if (loops.emptyTurns >= 3) {
         status = 'stuck'
         break
@@ -806,6 +881,12 @@ export class StreamOperator {
     metrics.estimatedTokens = Math.ceil((metrics.inputBytes + metrics.outputBytes) / 4)
     return {
       status,
+      ...(!direct &&
+        (status === 'max_turns' || status === 'stuck') && {
+          retryable: true,
+          nextAction:
+            'Inspect current state, then resume stream_task with remaining steps only. Verify prior effects first.',
+        }),
       summary,
       results,
       metrics: { ...metrics, rounds: metrics.timings.length, live: live?.stats },

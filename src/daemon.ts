@@ -16,6 +16,7 @@ import {
   LiveError,
   liveProvider,
   openAICompatibleConfigured,
+  ProviderInterrupted,
   ResponsesWsPool,
   ScriptedStreamProvider,
   type StreamingProvider,
@@ -30,6 +31,7 @@ import { RefRegistry } from './observation/ref-registry.ts'
 import { SnapshotCache } from './observation/snapshot-cache.ts'
 import { isMain } from './shared/entrypoint.ts'
 import { safeText } from './shared/sanitize.ts'
+import { streamTarget, validateStreamTarget } from './shared/stream-target.ts'
 import { type BrowserProfile, navigationWaits, profilePattern } from './types.ts'
 
 const id = z.string().trim().min(1).max(256)
@@ -61,13 +63,7 @@ const open = claim.extend({
   keepOpen: z.boolean().default(false),
   profile,
   waitUntil: z.enum(navigationWaits).default('commit'),
-  url: z
-    .url({ protocol: /^https?$/ })
-    .or(z.literal('about:blank'))
-    .refine(raw => {
-      const url = URL.parse(raw)
-      return url && !url.username && !url.password
-    }),
+  url: streamTarget.url.unwrap(),
 })
 const output = { compact: z.boolean().default(true), verbose: z.boolean().optional() }
 const budget = { maxNodes: z.int().min(1).max(2000).optional(), maxLabelChars: z.int().min(1).max(2048).optional() }
@@ -89,17 +85,14 @@ const run = agent.extend({
 const dsl = run.extend({ ...output, dsl: z.string().min(1), requestId: id.optional() })
 const stream = run
   .extend({
-    url: open.shape.url.optional(),
-    profile,
-    waitUntil: z.enum(navigationWaits).optional(),
-    closeOnDone: z.boolean().optional(),
+    ...streamTarget,
     async: z.boolean().default(false),
     task: z.string().min(1),
     provider: z.enum(providers).optional(),
     model: id.optional(),
     maxTurns: z.int().min(1).max(20).default(10),
   })
-  .refine(input => (input.url ? !input.tabIds : !input.profile && !input.waitUntil && input.closeOnDone === undefined))
+  .superRefine(validateStreamTarget)
 
 class HttpError extends Error {
   readonly status: number
@@ -206,6 +199,61 @@ interface StreamRun {
   pending: string[]
   state: { runId: string; status: string; error?: string; code?: string }
   work?: Promise<unknown>
+}
+
+class StreamFailure extends HttpError {
+  readonly details: StreamRun['state']
+  constructor(status: number, details: StreamRun['state']) {
+    super(status, 'Stream failed')
+    this.details = details
+  }
+}
+
+function conflictAdvice(message: string) {
+  if (message.includes('in progress'))
+    return { retryable: true, nextAction: 'Wait for the current operation to finish, then retry.' }
+  if (message.includes('Claim tab') || message.includes('leased') || message.includes('Unleased'))
+    return {
+      retryable: true,
+      nextAction: 'Check ownership, claim available tabs with tab_claim, then resume stream_task with distinct tabIds.',
+    }
+  return { retryable: false, nextAction: 'Check the request and current tab or stream status before continuing.' }
+}
+
+function streamFailure(run: StreamRun, error: unknown, opening: boolean) {
+  const cause = error instanceof ProviderInterrupted ? error.cause : error
+  const info = run.operator?.diagnostics() ?? {
+    stage: opening ? 'open' : 'attach',
+    transport: 'cdp',
+    commandsExecuted: 0,
+    dispatched: opening,
+    lastObservation: null,
+    fallbackReason: null,
+  }
+  const conflict = cause instanceof LeaseRequiredError || (cause instanceof HttpError && cause.status === 409)
+  const broker = isPublicBrokerError(cause)
+  const cdp = broker || conflict || ['observe', 'action', 'open', 'attach'].includes(info.stage)
+  const transport = cdp ? 'cdp' : info.transport
+  const reason = cause instanceof LiveError ? cause.code : 'failed'
+  const suffix = reason === 'response_failed' ? 'failed' : reason
+  const code = broker ? cause.code : conflict ? 'LEASE_CONFLICT' : `${transport}_${info.stage}_${suffix}`.toUpperCase()
+  const retryable =
+    !info.dispatched &&
+    (conflict || reason === 'connection' || reason === 'timeout' || cause instanceof ActionDisconnected)
+  Object.assign(run.state, info, {
+    transport,
+    code,
+    retryable,
+    error: broker ? cause.message : conflict ? 'Check tab ownership' : `${transport} ${info.stage}: ${reason}`,
+    nextAction: info.dispatched
+      ? 'Inspect the browser for prior effects before resuming stream_task. Do not repeat uncertain actions.'
+      : conflict
+        ? conflictAdvice('Claim tab').nextAction
+        : retryable
+          ? 'Retry stream_task after checking the connection.'
+          : 'Check provider and tab status before resuming stream_task.',
+  })
+  return new StreamFailure(conflict ? 409 : cause instanceof TabAttachTimeout ? 504 : 502, run.state)
 }
 
 interface CreatedTab {
@@ -476,6 +524,7 @@ export function createDaemon(
     signal: AbortSignal,
     reserve: (id: string) => void,
     initialWait?: (typeof navigationWaits)[number],
+    onAttached?: (id: string) => void,
   ): TabOperations {
     const adopted = new Set<string>()
     async function attach(tab: TabPage, url?: string) {
@@ -500,6 +549,7 @@ export function createDaemon(
         state.recovered = recovered
         signal.throwIfAborted()
         locks.renew(tabId, agentId, 60_000)
+        onAttached?.(tabId)
         dslCreatedBy.set(tabId, agentId)
         adopted.add(tabId)
         return state
@@ -607,9 +657,14 @@ export function createDaemon(
     const body = await readBody(req)
     if (path === '/tabs/tidy') return tidy(tidyInput.parse(body))
     if (path === '/dsl' || path === '/stream') {
-      const input = path === '/dsl' ? dsl.parse(body) : stream.parse(body)
+      const parsed = path === '/dsl' ? dsl.safeParse(body) : stream.safeParse(body)
+      if (!parsed.success) {
+        const issue = parsed.error.issues.find(issue => issue.code === 'custom' && !issue.path.length)
+        throw new HttpError(400, issue?.message ?? 'Invalid request')
+      }
+      const input = parsed.data
       const { agentId } = input
-      await adapter.ensureConnected?.()
+      if ('dsl' in input) await adapter.ensureConnected?.()
       // Check before resolving leases: the original batch may have closed them.
       const key = 'dsl' in input && input.requestId ? JSON.stringify([agentId, input.requestId]) : undefined
       const digest = key ? createHash('sha256').update(JSON.stringify(input)).digest('hex') : ''
@@ -650,6 +705,9 @@ export function createDaemon(
       }
       const background = 'async' in input && input.async
       const lifetime = AbortSignal.any([shutdown.signal, record.controller.signal, ...(background ? [] : [signal])])
+      const heartbeat = new AbortController()
+      const renewal = AbortSignal.any([lifetime, heartbeat.signal])
+      const maintain = 'task' in input ? (id: string) => locks.keepAlive(id, agentId, renewal) : undefined
       const execute = async (reserve: (id: string) => void) => {
         lifetime.throwIfAborted()
         ids.forEach(assertOwner)
@@ -707,7 +765,7 @@ export function createDaemon(
               signal: actionSignal,
               validate,
               ...('task' in input && { maxTurns: input.maxTurns, model: input.model }),
-              operations: tabOperations(agentId, actionSignal, reserve),
+              operations: tabOperations(agentId, actionSignal, reserve, undefined, maintain),
             },
             'dsl' in input,
           )
@@ -736,9 +794,14 @@ export function createDaemon(
         }
       }
       const work = schedule(ids, async reserve => {
+        lifetime.throwIfAborted()
+        if (maintain) {
+          ids.forEach(maintain)
+          await adapter.ensureConnected?.()
+        }
         if (!url || !('task' in input)) return execute(reserve)
         lifetime.throwIfAborted()
-        const ops = tabOperations(agentId, lifetime, reserve, input.waitUntil ?? 'domcontentloaded')
+        const ops = tabOperations(agentId, lifetime, reserve, input.waitUntil ?? 'domcontentloaded', maintain)
         const { tab } = await ops.open(input.profile, url)
         const { tabId } = tab
         ids.push(tabId)
@@ -779,18 +842,14 @@ export function createDaemon(
           error => {
             record.state.status = lifetime.aborted ? 'aborted' : 'failed'
             if (!lifetime.aborted) {
-              if (isPublicBrokerError(error)) {
-                Object.assign(record.state, { error: error.message, code: error.code })
-              } else {
-                record.state.error = 'Stream operation failed'
-                if (error instanceof LiveError) record.state.code = error.code
-              }
+              const failure = streamFailure(record, error, !!url)
+              if (!background) throw failure
             }
-            if (!background && !lifetime.aborted) throw error
             return record.state
           },
         )
         .finally(() => {
+          heartbeat.abort()
           record.operator = undefined
           record.work = undefined
           setTimeout(() => streams.delete(runId), 300_000).unref()
@@ -988,8 +1047,8 @@ export function createDaemon(
     try {
       res.end(JSON.stringify(await route(req, controller.signal)))
     } catch (error) {
-      if (error instanceof LiveError) {
-        res.writeHead(502).end(JSON.stringify({ code: error.code, error: 'Stream operation failed' }))
+      if (error instanceof StreamFailure) {
+        res.writeHead(error.status).end(JSON.stringify(error.details))
         return
       }
       if (isPublicBrokerError(error)) {
@@ -1025,7 +1084,16 @@ export function createDaemon(
               ? 'Invalid request'
               : 'Broker operation failed'
       const action = sessionRoute.test(URL.parse(req.url ?? '/', 'http://127.0.0.1')?.pathname ?? '')
-      res.writeHead(status).end(JSON.stringify(action ? { ok: false, error: safeText(message) } : { error: message }))
+      res.writeHead(status).end(
+        JSON.stringify(
+          action
+            ? { ok: false, error: safeText(message) }
+            : {
+                error: message,
+                ...(status === 409 && conflictAdvice(message)),
+              },
+        ),
+      )
     }
   })
   server.once('listening', () => {

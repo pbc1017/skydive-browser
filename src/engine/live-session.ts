@@ -342,6 +342,24 @@ export class LiveError extends Error {
   }
 }
 
+// Only connection establishment failures prove that no HTTP body was sent.
+export async function fetchStream(url: string, init: RequestInit) {
+  try {
+    return await fetch(url, init)
+  } catch (error) {
+    const code = error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined)?.code : undefined
+    if (init.signal?.aborted || !code || !['ECONNREFUSED', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code))
+      throw error
+    return fetch(url, init)
+  }
+}
+
+export class BeforeSendError extends LiveError {
+  constructor() {
+    super('connection')
+  }
+}
+
 export function providerError(code: unknown, fallback: LiveError['code'] = 'connection') {
   if (['401', '403', 'invalid_api_key', 'authentication_error'].includes(String(code)))
     return new LiveError('authentication')
@@ -367,7 +385,7 @@ export abstract class SocketSession<Message> extends DuplexSession {
     return providerError(code)
   }
   protected send(message: object) {
-    if (this.ws?.readyState !== WebSocket.OPEN) throw new Error('Live socket unavailable')
+    if (this.ws?.readyState !== WebSocket.OPEN) throw new BeforeSendError()
     this.ws.send(JSON.stringify(message))
   }
   protected async open(url: string, headers: Record<string, string>, setupTimeoutMs = 15_000) {
@@ -408,8 +426,8 @@ export abstract class SocketSession<Message> extends DuplexSession {
         if (message.error)
           return fail(this.socketError(message.type, message.error.code ?? message.error.status ?? message.error.type))
         this.receive(message)
-      } catch {
-        fail(providerError(undefined))
+      } catch (error) {
+        fail(error instanceof LiveError ? error : providerError(undefined))
       }
     })
     // Bound the entire setup, including DNS and warmup. All callers joining
@@ -621,7 +639,7 @@ export class OpenAIResponsesLiveSession extends DuplexSession {
       url === 'https://api.openai.com/v1/responses',
     )
     try {
-      const response = await fetch(url, {
+      const response = await fetchStream(url, {
         method: 'POST',
         signal,
         redirect: 'error',
